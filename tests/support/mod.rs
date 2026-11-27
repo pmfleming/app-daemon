@@ -116,7 +116,7 @@ impl Session {
         let compositor = MockCompositor::start(root.path()).await?;
         let (bus, address) =
             private_bus::start(tool("dbus-daemon")?, root.path(), DEADLINE).await?;
-        let connection = zbus::connection::Builder::address(address.as_str())?
+        let connection = zbus::connection::Builder::address(address.as_str())
             .build()
             .await?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_app-daemon"));
@@ -223,7 +223,7 @@ impl Session {
         Ok(Proxy::new(&self.connection, BUS_NAME, OBJECT_PATH, INTERFACE).await?)
     }
     pub async fn other_connection(&self) -> Result<Connection> {
-        Ok(zbus::connection::Builder::address(self.address.as_str())?
+        Ok(zbus::connection::Builder::address(self.address.as_str())
             .build()
             .await?)
     }

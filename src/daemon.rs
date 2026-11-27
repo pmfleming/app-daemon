@@ -327,11 +327,8 @@ pub async fn run() -> Result<()> {
         subscriptions: Arc::clone(&subscriptions),
     };
     let connection = connection::Builder::session()
-        .context("connect to session D-Bus")?
         .name(BUS_NAME)
-        .context("claim app-daemon bus name")?
         .serve_at(OBJECT_PATH, daemon)
-        .context("export app-daemon interface")?
         .build()
         .await
         .context("start app-daemon D-Bus service")?;

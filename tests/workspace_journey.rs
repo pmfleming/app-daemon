@@ -29,7 +29,7 @@ struct Activation {
 }
 #[zbus::interface(name = "org.freedesktop.Application")]
 impl Activation {
-    fn activate(&self, _platform: std::collections::HashMap<String, zbus::zvariant::OwnedValue>) {
+    fn activate(&self, _platform: std::collections::HashMap<String, zbus::OwnedVariant>) {
         if self.delayed.load(std::sync::atomic::Ordering::Relaxed) {
             let activation = self.clone();
             fs::write(self.root.join("handoff"), "accepted").unwrap();
@@ -303,9 +303,9 @@ async fn real_daemons_launch_recover_and_close_on_private_compositor() -> Result
         children: children.clone(),
         delayed: delayed.clone(),
     };
-    let bus = zbus::connection::Builder::address(bus_address.as_str())?
-        .name("org.example.WorkspaceFixture")?
-        .serve_at("/org/example/WorkspaceFixture", activation)?
+    let bus = zbus::connection::Builder::address(bus_address.as_str())
+        .name("org.example.WorkspaceFixture")
+        .serve_at("/org/example/WorkspaceFixture", activation)
         .build()
         .await?;
     fs::write(

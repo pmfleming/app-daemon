@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 struct Manager;
 #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
 impl Manager {
-    fn get_unit(&self, name: &str) -> zbus::fdo::Result<zbus::zvariant::OwnedObjectPath> {
+    fn get_unit(&self, name: &str) -> zbus::fdo::Result<zbus::OwnedObjectPath> {
         if !name.starts_with("app-") || !name.ends_with(".service") {
             return Err(zbus::fdo::Error::Failed("not a launch service".into()));
         }
@@ -176,14 +176,14 @@ async fn singleton_new_window_is_placed_but_existing_window_and_activation_stay_
 struct BusApplication(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 #[zbus::interface(name = "org.freedesktop.Application")]
 impl BusApplication {
-    fn activate(&self, _platform: std::collections::HashMap<String, zbus::zvariant::OwnedValue>) {
+    fn activate(&self, _platform: std::collections::HashMap<String, zbus::OwnedVariant>) {
         self.0.lock().unwrap().push("activate".into());
     }
     fn activate_action(
         &self,
         action: &str,
-        _parameters: Vec<zbus::zvariant::OwnedValue>,
-        _platform: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        _parameters: Vec<zbus::OwnedVariant>,
+        _platform: std::collections::HashMap<String, zbus::OwnedVariant>,
     ) {
         self.0.lock().unwrap().push(action.into());
     }

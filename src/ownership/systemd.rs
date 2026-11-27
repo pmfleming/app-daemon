@@ -5,7 +5,7 @@ use crate::{
 };
 use futures::{StreamExt, stream};
 use std::time::Duration;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 type Unit = (
     String,
@@ -112,11 +112,8 @@ async fn uncached_proxy<'a>(
 ) -> Option<zbus::Proxy<'a>> {
     zbus::proxy::Builder::new(connection)
         .destination(BUS)
-        .ok()?
         .path(path.as_str())
-        .ok()?
         .interface(interface)
-        .ok()?
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await

@@ -123,7 +123,7 @@ pub(super) async fn unit_main_pid(unit: &str) -> Option<u32> {
         )
         .await
         .ok()?;
-        let path: zbus::zvariant::OwnedObjectPath = manager.call("GetUnit", &(unit,)).await.ok()?;
+        let path: zbus::OwnedObjectPath = manager.call("GetUnit", &(unit,)).await.ok()?;
         let service = zbus::Proxy::new(
             &connection,
             "org.freedesktop.systemd1",

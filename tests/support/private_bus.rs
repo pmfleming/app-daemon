@@ -44,7 +44,7 @@ pub(crate) async fn start(
     // Check the running bus, not just its XML: adding service directories must
     // fail the fixture before any app-daemon request could activate a service.
     timeout(deadline, async {
-        let connection = zbus::connection::Builder::address(address.as_str())?
+        let connection = zbus::connection::Builder::address(address.as_str())
             .build()
             .await?;
         let bus = zbus::fdo::DBusProxy::new(&connection).await?;

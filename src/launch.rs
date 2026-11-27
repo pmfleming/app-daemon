@@ -196,7 +196,7 @@ async fn activate_dbus(id: &str, action: Option<&str>) -> anyhow::Result<LaunchR
         .await?;
         let startup = std::env::var("DESKTOP_STARTUP_ID").ok();
         let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
-        let mut platform = std::collections::HashMap::<&str, zbus::zvariant::Value<'_>>::new();
+        let mut platform = std::collections::HashMap::<&str, zbus::Variant<'_>>::new();
         if let Some(startup) = &startup {
             platform.insert("desktop-startup-id", startup.as_str().into());
         }
@@ -207,7 +207,7 @@ async fn activate_dbus(id: &str, action: Option<&str>) -> anyhow::Result<LaunchR
             proxy
                 .call::<_, _, ()>(
                     "ActivateAction",
-                    &(action, Vec::<zbus::zvariant::Value<'_>>::new(), platform),
+                    &(action, Vec::<zbus::Variant<'_>>::new(), platform),
                 )
                 .await?;
         } else {
@@ -230,20 +230,14 @@ async fn activate_dbus(id: &str, action: Option<&str>) -> anyhow::Result<LaunchR
 
 fn activation_address(
     id: &str,
-) -> anyhow::Result<(
-    zbus::names::WellKnownName<'_>,
-    zbus::zvariant::OwnedObjectPath,
-)> {
+) -> anyhow::Result<(zbus::names::WellKnownName<'_>, zbus::OwnedObjectPath)> {
     let name = id
         .strip_suffix(".desktop")
         .context("D-Bus desktop ID must end in .desktop")?;
     let destination =
         zbus::names::WellKnownName::try_from(name).context("invalid D-Bus application name")?;
     let path = format!("/{}", name.replace('.', "/").replace('-', "_"));
-    Ok((
-        destination,
-        zbus::zvariant::OwnedObjectPath::try_from(path)?,
-    ))
+    Ok((destination, zbus::OwnedObjectPath::try_from(path)?))
 }
 
 pub async fn launch_desktop(id: &str) -> anyhow::Result<LaunchReceipt> {

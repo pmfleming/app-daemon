@@ -100,12 +100,12 @@ async fn exact_result_limit_and_one_byte_over_on_socket_bridge_and_dbus() -> Res
         subscriptions: subscriptions.clone(),
     };
     let (mut bus, address) = private_bus::start("dbus-daemon", root.path(), DEADLINE).await?;
-    let service = zbus::connection::Builder::address(address.as_str())?
-        .name(api::BUS_NAME)?
-        .serve_at(api::OBJECT_PATH, daemon)?
+    let service = zbus::connection::Builder::address(address.as_str())
+        .name(api::BUS_NAME)
+        .serve_at(api::OBJECT_PATH, daemon)
         .build()
         .await?;
-    let client = zbus::connection::Builder::address(address.as_str())?
+    let client = zbus::connection::Builder::address(address.as_str())
         .build()
         .await?;
     let proxy = zbus::Proxy::new(&client, api::BUS_NAME, api::OBJECT_PATH, api::INTERFACE).await?;
