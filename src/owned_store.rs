@@ -318,6 +318,17 @@ impl OwnedStore {
         Err(turso::Error::Error(message.into()))
     }
 
+    /// Fail a transaction body as an injected write or rollback fault requests.
+    #[cfg(test)]
+    pub(crate) fn inject_write_fault(&mut self) -> Result<()> {
+        match self.fault {
+            Some(Fault::Write) => self.fault = None,
+            Some(Fault::Rollback) => {}
+            _ => return Ok(()),
+        }
+        anyhow::bail!("injected write failure")
+    }
+
     fn harden_sidecars(&self) -> Result<()> {
         for suffix in SIDECARS {
             let path = sidecar(&self.path, suffix);

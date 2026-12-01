@@ -338,36 +338,13 @@ impl Package {
             .and_then(|t| t["installed_version"].as_str())
             .map(str::to_owned);
         let release = tool
-            .and_then(|t| {
-                let source = t["latest_release"]["source"].as_str()?;
-                let version = t["latest_version"].as_str()?;
-                let checked_at = t["last_successful_check"].as_u64()?;
-                Some(Release {
-                    version: Some(version.into()),
-                    source: source.into(),
-                    checked_at: Some(checked_at),
-                    attempted_at: t["last_attempt"].as_u64().or(Some(checked_at)),
-                    stale: t["stale"].as_bool().unwrap_or(true),
-                    // Installation/build failures do not invalidate successful release observations.
-                    error: None,
-                })
-            })
+            .and_then(tool_release)
             .or_else(|| self.release.clone())
             .map(|mut release| {
                 release.stale |= observations.stale;
                 release
             });
-        let update_route = if self.vendor_tool.is_some() {
-            UpdateRoute::Vendor
-        } else if self.kind.as_deref() == Some("local-helper") {
-            UpdateRoute::Local
-        } else if self.update_route != UpdateRoute::Unknown {
-            self.update_route
-        } else if self.store_path.is_some() {
-            UpdateRoute::Nixos
-        } else {
-            UpdateRoute::Unknown
-        };
+        let update_route = self.route();
         let release_state = release_state(
             release.as_ref(),
             active.as_deref().or(self.version.as_deref()),
@@ -392,6 +369,58 @@ impl Package {
             channel: self.channel.clone(),
         }
     }
+
+    fn route(&self) -> UpdateRoute {
+        if self.vendor_tool.is_some() {
+            UpdateRoute::Vendor
+        } else if self.kind.as_deref() == Some("local-helper") {
+            UpdateRoute::Local
+        } else if self.update_route != UpdateRoute::Unknown {
+            self.update_route
+        } else if self.store_path.is_some() {
+            UpdateRoute::Nixos
+        } else {
+            UpdateRoute::Unknown
+        }
+    }
+
+    /// The catalog records this package belongs to: an explicit reviewed
+    /// desktop ID, or the exact store output owning the desktop file. Never
+    /// infer identity from display names.
+    fn owns(&self, id: &str, owner: Option<&String>) -> bool {
+        self.desktop_ids.iter().any(|desktop| desktop == id)
+            || self
+                .store_path
+                .as_ref()
+                .is_some_and(|path| owner == Some(path))
+    }
+
+    fn fallback_record(&self) -> Record {
+        Record {
+            id: format!("package:{}", self.name),
+            name: self.name.clone(),
+            icon: "application-x-executable".into(),
+            kind: self.kind.clone().unwrap_or_else(|| "system".into()),
+            category: String::new(),
+            installations: Vec::new(),
+        }
+    }
+}
+
+/// The latest successful release a vendor tool observed.
+fn tool_release(tool: &serde_json::Value) -> Option<Release> {
+    let source = tool["latest_release"]["source"].as_str()?;
+    let version = tool["latest_version"].as_str()?;
+    let checked_at = tool["last_successful_check"].as_u64()?;
+    Some(Release {
+        version: Some(version.into()),
+        source: source.into(),
+        checked_at: Some(checked_at),
+        attempted_at: tool["last_attempt"].as_u64().or(Some(checked_at)),
+        stale: tool["stale"].as_bool().unwrap_or(true),
+        // Installation/build failures do not invalidate successful release observations.
+        error: None,
+    })
 }
 
 pub(crate) fn compose(
@@ -423,35 +452,22 @@ pub(crate) fn compose(
         .collect();
     for package in &observations.applications.packages {
         let installation = package.installation(observations);
-        // An explicit reviewed desktop ID wins. Otherwise match the exact store
-        // output owning the desktop file. Never infer identity from display names.
-        let mut matches = records.iter_mut().filter(|(id, _)| {
-            owners.get(id.as_str()).is_some_and(|path| {
-                package.desktop_ids.contains(*id)
-                    || package
-                        .store_path
-                        .as_ref()
-                        .is_some_and(|value| path.as_ref() == Some(value))
-            })
+        let mut owned = records.iter_mut().filter(|(id, _)| {
+            owners
+                .get(id.as_str())
+                .is_some_and(|path| package.owns(id, path.as_ref()))
         });
-        if let Some((_, first)) = matches.next() {
+        if let Some((_, first)) = owned.next() {
             // Only additional desktop identities need a copy of the installation.
-            for (_, record) in matches {
+            for (_, record) in owned {
                 record.installations.push(installation.clone());
             }
             first.installations.push(installation);
         } else {
-            let id = format!("package:{}", package.name);
+            let record = package.fallback_record();
             records
-                .entry(id.clone())
-                .or_insert_with(|| Record {
-                    id,
-                    name: package.name.clone(),
-                    icon: "application-x-executable".into(),
-                    kind: package.kind.clone().unwrap_or_else(|| "system".into()),
-                    category: String::new(),
-                    installations: Vec::new(),
-                })
+                .entry(record.id.clone())
+                .or_insert(record)
                 .installations
                 .push(installation);
         }
@@ -459,11 +475,18 @@ pub(crate) fn compose(
     let mut entries: Vec<_> = records.into_values().collect();
     for record in &mut entries {
         record.installations.sort_by(|a, b| {
-            a.scope
-                .cmp(&b.scope)
-                .then_with(|| a.package_name.cmp(&b.package_name))
-                .then_with(|| a.store_path.cmp(&b.store_path))
-                .then_with(|| a.declared_version.cmp(&b.declared_version))
+            (
+                &a.scope,
+                &a.package_name,
+                &a.store_path,
+                &a.declared_version,
+            )
+                .cmp(&(
+                    &b.scope,
+                    &b.package_name,
+                    &b.store_path,
+                    &b.declared_version,
+                ))
         });
         record.installations.dedup();
     }
@@ -475,22 +498,23 @@ pub(crate) fn compose(
             r.id.clone(),
         )
     });
+    let inventory = &observations.applications;
     let revision = crate::metrics::json_revision(crate::metrics::revision(
         &serde_json::to_string(&(
             &entries,
-            observations.applications.available,
-            &observations.applications.error,
-            observations.applications.total,
+            inventory.available,
+            &inventory.error,
+            inventory.total,
         ))
-        .unwrap(),
+        .unwrap_or_default(),
     ));
     Snapshot {
         revision,
         observed_at: crate::history::now_milliseconds() / 1000,
-        inventory_available: observations.applications.available,
-        inventory_total: observations.applications.total,
-        inventory_included: observations.applications.packages.len(),
-        error: observations.applications.error.clone(),
+        inventory_available: inventory.available,
+        inventory_total: inventory.total,
+        inventory_included: inventory.packages.len(),
+        error: inventory.error.clone(),
         entries,
     }
 }

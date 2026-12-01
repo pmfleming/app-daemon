@@ -75,17 +75,9 @@ impl Store {
     pub(crate) fn snapshot(&self) -> Result<Option<Snapshot>> {
         self.db.healthy()?;
         futures::executor::block_on(async {
-            let Some(row) = self
-                .db
-                .connection
-                .query("SELECT payload FROM snapshot WHERE id=1", ())
-                .await?
-                .next()
-                .await?
-            else {
+            let Some(mut snapshot) = self.singleton::<Snapshot>("snapshot").await? else {
                 return Ok(None);
             };
-            let mut snapshot: Snapshot = serde_json::from_str(&row.get::<String>(0)?)?;
             let mut rows = self.db.connection.query("SELECT payload FROM applications ORDER BY CASE kind WHEN 'desktop-application' THEN 0 WHEN 'desktop-shortcut' THEN 1 WHEN 'command-line' THEN 2 WHEN 'system' THEN 3 ELSE 4 END, category,sort_name,id", ()).await?;
             while let Some(row) = rows.next().await? {
                 snapshot
@@ -97,19 +89,26 @@ impl Store {
     }
     pub(crate) fn observations(&self) -> Result<super::Observations> {
         self.db.healthy()?;
-        futures::executor::block_on(async {
-            match self
-                .db
-                .connection
-                .query("SELECT payload FROM worker_observation WHERE id=1", ())
-                .await?
-                .next()
-                .await?
-            {
-                Some(row) => Ok(serde_json::from_str(&row.get::<String>(0)?)?),
-                None => Ok(Default::default()),
-            }
-        })
+        futures::executor::block_on(self.singleton("worker_observation"))
+            .map(Option::unwrap_or_default)
+    }
+    /// Decode the payload of a single-row table.
+    async fn singleton<T: serde::de::DeserializeOwned>(&self, table: &str) -> Result<Option<T>> {
+        let sql = format!("SELECT payload FROM {table} WHERE id=1");
+        match self.db.connection.query(sql, ()).await?.next().await? {
+            Some(row) => Ok(Some(serde_json::from_str(&row.get::<String>(0)?)?)),
+            None => Ok(None),
+        }
+    }
+    async fn put_singleton(&self, table: &str, payload: &impl serde::Serialize) -> Result<()> {
+        let sql = format!(
+            "INSERT INTO {table}(id,payload) VALUES (1,?1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload"
+        );
+        self.db
+            .connection
+            .execute(sql, [serde_json::to_string(payload)?])
+            .await?;
+        Ok(())
     }
     // Runs while holding an owned mutex in spawn_blocking: cancellation cannot
     // interrupt a transaction or publish an uncommitted category change.
@@ -126,25 +125,42 @@ impl Store {
         );
         futures::executor::block_on(async {
             self.db.begin().await?;
-            let result = async {
-                self.db.connection.execute("DELETE FROM applications", ()).await?;
-                for record in &snapshot.entries {
-                    self.db.connection.execute("INSERT INTO applications(id,kind,category,sort_name,payload) VALUES (?1,?2,?3,?4,?5)",
-                        turso::params![record.id.clone(), record.kind.clone(), record.category.clone(), record.name.to_lowercase(), serde_json::to_string(record)?]).await?;
-                }
-                let metadata = Snapshot { entries: Vec::new(), error: snapshot.error.clone(), ..*snapshot };
-                self.db.connection.execute("INSERT INTO snapshot(id,payload) VALUES (1,?1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", [serde_json::to_string(&metadata)?]).await?;
-                self.db.connection.execute("INSERT INTO worker_observation(id,payload) VALUES (1,?1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", [serde_json::to_string(observations)?]).await?;
-                if let Some(settings) = settings {
-                    self.db.connection.execute("DELETE FROM preferences", ()).await?;
-                    for (id, preference) in settings.entries() {
-                        self.db.connection.execute("INSERT INTO preferences(id,payload) VALUES (?1,?2)",
-                            turso::params![id.clone(), serde_json::to_string(preference)?]).await?;
-                    }
-                }
-                Ok(())
-            }.await;
+            let result = self.write(snapshot, settings, observations).await;
             self.db.finish(result).await
         })
+    }
+    async fn write(
+        &self,
+        snapshot: &Snapshot,
+        settings: Option<&SettingsStore>,
+        observations: &super::Observations,
+    ) -> Result<()> {
+        let connection = &self.db.connection;
+        connection.execute("DELETE FROM applications", ()).await?;
+        for record in &snapshot.entries {
+            connection.execute("INSERT INTO applications(id,kind,category,sort_name,payload) VALUES (?1,?2,?3,?4,?5)",
+                turso::params![record.id.clone(), record.kind.clone(), record.category.clone(), record.name.to_lowercase(), serde_json::to_string(record)?]).await?;
+        }
+        let metadata = Snapshot {
+            entries: Vec::new(),
+            error: snapshot.error.clone(),
+            ..*snapshot
+        };
+        self.put_singleton("snapshot", &metadata).await?;
+        self.put_singleton("worker_observation", observations)
+            .await?;
+        let Some(settings) = settings else {
+            return Ok(());
+        };
+        connection.execute("DELETE FROM preferences", ()).await?;
+        for (id, preference) in settings.entries() {
+            connection
+                .execute(
+                    "INSERT INTO preferences(id,payload) VALUES (?1,?2)",
+                    turso::params![id.clone(), serde_json::to_string(preference)?],
+                )
+                .await?;
+        }
+        Ok(())
     }
 }

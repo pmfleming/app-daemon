@@ -65,12 +65,8 @@ impl PreparedAction {
         mut params: ExecuteParams,
         preferred_workspace: Option<&str>,
     ) -> Self {
-        if matches!(
-            params.action,
-            ApplicationAction::Activate
-                | ApplicationAction::Launch
-                | ApplicationAction::DesktopAction
-        ) && params.launch_target == shelllist_daemon_core::workspace_wire::LaunchTarget::Default
+        if params.action.launches()
+            && params.launch_target == shelllist_daemon_core::workspace_wire::LaunchTarget::Default
             && let Some(workspace) = preferred_workspace
         {
             params.workspace_id = Some(workspace.into());
@@ -87,12 +83,6 @@ impl PreparedAction {
         settings: Option<&crate::settings::ApplicationSettings>,
     ) -> anyhow::Result<Self> {
         use shelllist_daemon_core::workspace_wire::LaunchTarget;
-        let launchable = matches!(
-            self.params.action,
-            ApplicationAction::Activate
-                | ApplicationAction::Launch
-                | ApplicationAction::DesktopAction
-        );
         let regular = self
             .catalog
             .by_id(&self.params.target_id)
@@ -102,8 +92,8 @@ impl PreparedAction {
                 || (regular && self.params.action == ApplicationAction::Launch),
             "workspace override requires a desktop application launch"
         );
-        if launchable && regular {
-            if std::env::var("SHELLLIST_TEMPORARY_WORKSPACES").as_deref() == Ok("0") {
+        if self.params.action.launches() && regular {
+            if !temporary_workspaces_enabled() {
                 anyhow::ensure!(
                     self.params.launch_target != LaunchTarget::New,
                     "temporary workspace creation disabled"
@@ -141,7 +131,17 @@ impl PreparedAction {
     }
 }
 
+/// Launches may reserve temporary workspaces unless explicitly disabled.
+pub(super) fn temporary_workspaces_enabled() -> bool {
+    std::env::var("SHELLLIST_TEMPORARY_WORKSPACES").as_deref() != Ok("0")
+}
+
 impl ApplicationAction {
+    /// Whether this action may start the application.
+    pub(super) const fn launches(self) -> bool {
+        matches!(self, Self::Activate | Self::Launch | Self::DesktopAction)
+    }
+
     const fn as_str(self) -> &'static str {
         match self {
             Self::Activate => "activate",
@@ -341,78 +341,37 @@ async fn launch_on_workspace(
     let entry = catalog
         .by_id(&params.target_id)
         .context("application is no longer available")?;
-    let reservation = if let Some(context) = progress.context {
-        let request = shelllist_daemon_core::workspace_wire::Create {
-            request_id: progress.operation_id.into(),
-            context: context.clone(),
-            purpose: shelllist_daemon_core::workspace_wire::Purpose::Launch,
-            workspace_id: params
-                .workspace_id
-                .as_ref()
-                .map(|id| id.parse())
-                .transpose()?,
-            origin: entry.name.clone(),
-            icon: entry.icon.clone(),
-        };
-        progress
-            .service
-            .launch_journal
-            .lock()
-            .await
-            .reserve(progress.operation_id, request.clone())
-            .await?;
-        let reply = super::workspaces::call("workspace.create", request).await?;
-        Some(super::workspaces::Reservation(serde_json::from_value(
-            reply["lease"].clone(),
-        )?))
-    } else {
-        None
-    };
+    let reservation = progress.reserve(params, entry).await?;
     if reservation.is_some() {
-        let baseline = serde_json::json!({"dispatch":"may-start", "windows":windows.clients.iter().map(|w| serde_json::json!({"address":w.address,"pid":w.pid,"workspace":w.workspace.id})).collect::<Vec<_>>(), "roots":existing.roots().collect::<Vec<_>>()});
-        progress
-            .service
-            .launch_journal
-            .lock()
-            .await
-            .handoff(progress.operation_id, baseline)
-            .await?;
+        progress.journal_baseline(windows, &existing).await?;
     }
     let mut launch = launch::launch_entry(entry, action).await?;
     launch.include_existing(existing);
-    if reservation.is_some() {
+    if reservation.is_some()
+        && let Err(error) = progress.journal_receipt(&launch).await
+    {
         // Preserve the receipt even if persistence fails after external handoff.
-        if let Err(error) = progress
-            .service
-            .launch_journal
-            .lock()
-            .await
-            .receipt(progress.operation_id, &launch)
-            .await
-        {
-            return Ok(ActionOutcome::launched(
-                catalog,
-                params,
-                launch,
-                Err(error),
-                windows.available,
-            ));
-        }
+        return Ok(ActionOutcome::launched(
+            catalog,
+            params,
+            launch,
+            Err(error),
+            windows.available,
+        ));
     }
-    let launch_only = entry.launch_only;
-    if !launch_only {
-        let workspace = reservation
+    if !entry.launch_only {
+        launch.placement = reservation
             .as_ref()
             .map(|r| r.0.workspace_id.to_string())
-            .or_else(|| params.workspace_id.clone());
-        launch.placement = workspace.as_ref().map(|workspace| WorkspacePlacement {
-            workspace_id: workspace.clone(),
-            status: PlacementStatus::Pending,
-            reason: None,
-        });
+            .or_else(|| params.workspace_id.clone())
+            .map(|workspace_id| WorkspacePlacement {
+                workspace_id,
+                status: PlacementStatus::Pending,
+                reason: None,
+            });
     }
     progress.handed_off(params, &launch).await;
-    let result = if launch_only || (!focus && launch.placement.is_none()) {
+    let result = if entry.launch_only || (!focus && launch.placement.is_none()) {
         Ok(true)
     } else {
         place_launched_window(
@@ -433,6 +392,64 @@ async fn launch_on_workspace(
         result,
         windows.available,
     ))
+}
+
+impl LaunchProgress<'_> {
+    /// Journal and create the destination workspace before any launch effect.
+    async fn reserve(
+        &self,
+        params: &ExecuteParams,
+        entry: &crate::catalog::CatalogEntry,
+    ) -> anyhow::Result<Option<super::workspaces::Reservation>> {
+        let Some(context) = self.context else {
+            return Ok(None);
+        };
+        let request = shelllist_daemon_core::workspace_wire::Create {
+            request_id: self.operation_id.into(),
+            context: context.clone(),
+            purpose: shelllist_daemon_core::workspace_wire::Purpose::Launch,
+            workspace_id: params
+                .workspace_id
+                .as_ref()
+                .map(|id| id.parse())
+                .transpose()?,
+            origin: entry.name.clone(),
+            icon: entry.icon.clone(),
+        };
+        self.service
+            .launch_journal
+            .lock()
+            .await
+            .reserve(self.operation_id, request.clone())
+            .await?;
+        let reply = super::workspaces::call("workspace.create", request).await?;
+        Ok(Some(super::workspaces::Reservation(
+            serde_json::from_value(reply["lease"].clone())?,
+        )))
+    }
+
+    async fn journal_baseline(
+        &self,
+        windows: &Snapshot,
+        existing: &launch::Provenance,
+    ) -> anyhow::Result<()> {
+        let baseline = serde_json::json!({"dispatch":"may-start", "windows":windows.clients.iter().map(|w| serde_json::json!({"address":w.address,"pid":w.pid,"workspace":w.workspace.id})).collect::<Vec<_>>(), "roots":existing.roots().collect::<Vec<_>>()});
+        self.service
+            .launch_journal
+            .lock()
+            .await
+            .handoff(self.operation_id, baseline)
+            .await
+    }
+
+    async fn journal_receipt(&self, launch: &LaunchReceipt) -> anyhow::Result<()> {
+        self.service
+            .launch_journal
+            .lock()
+            .await
+            .receipt(self.operation_id, launch)
+            .await
+    }
 }
 
 impl ActionOutcome {

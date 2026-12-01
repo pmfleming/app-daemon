@@ -195,20 +195,24 @@ pub(super) struct LaunchJournal {
 
 impl LaunchJournal {
     fn load(&mut self) -> Result<&mut Journal> {
-        if self.loaded.is_none() {
-            let client = shelllist_hyprland::Client::default();
-            let session = client
-                .instance_signature()?
-                .context("compositor session required")?
-                .to_owned();
-            let root = std::env::var_os("XDG_RUNTIME_DIR").context("runtime directory required")?;
-            let path = PathBuf::from(root)
-                .join("app-daemon")
-                .join(format!("launches-{session}.json"));
-            let journal = Journal::read(&path, &session)?;
-            self.loaded = Some((path, journal));
-        }
-        Ok(&mut self.loaded.as_mut().unwrap().1)
+        let loaded = match self.loaded.take() {
+            Some(loaded) => loaded,
+            None => {
+                let client = shelllist_hyprland::Client::default();
+                let session = client
+                    .instance_signature()?
+                    .context("compositor session required")?
+                    .to_owned();
+                let root =
+                    std::env::var_os("XDG_RUNTIME_DIR").context("runtime directory required")?;
+                let path = PathBuf::from(root)
+                    .join("app-daemon")
+                    .join(format!("launches-{session}.json"));
+                let journal = Journal::read(&path, &session)?;
+                (path, journal)
+            }
+        };
+        Ok(&mut self.loaded.insert(loaded).1)
     }
 
     async fn save(&mut self) -> Result<()> {

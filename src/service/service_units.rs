@@ -54,60 +54,83 @@ pub(super) async fn track(service: Weak<ApplicationService>) {
     let Some(initial) = service.upgrade() else {
         return;
     };
-    let mut resumes = initial.resume_events.clone();
-    let mut states = initial.subscribe_state();
+    let mut events = Events {
+        resumes: initial.resume_events.clone(),
+        states: initial.subscribe_state(),
+    };
     drop(initial);
     loop {
         if let Some((tracker, jobs)) = SystemdTracker::connect().await {
-            let mut schedule = RecoverySchedule::new(jobs.is_some());
-            let mut jobs = jobs.map(|jobs| jobs.fuse());
-            let mut catalog_revision = None;
-            let mut next_full = time::Instant::now();
-            loop {
-                if time::Instant::now() >= next_full {
-                    let Some(service) = service.upgrade() else {
-                        return;
-                    };
-                    let catalog = Arc::clone(&*service.catalog.read().await);
-                    catalog_revision = Some(catalog.revision);
-                    let recovery = tracker.recover_all(&catalog).await;
-                    next_full = time::Instant::now() + schedule.after(recovery.incomplete);
-                    service.claim_services(recovery.claims).await;
-                }
-                tokio::select! {
-                    job = next_job(&mut jobs) => {
-                        // A closed stream means the bus connection is gone.
-                        let Some(job) = job else { break };
-                        let Some(service) = service.upgrade() else { return };
-                        let catalog = Arc::clone(&*service.catalog.read().await);
-                        let Recovery { claims, incomplete } = tracker.recover_job(&catalog, &job).await;
-                        if incomplete {
-                            next_full = next_full.min(time::Instant::now() + FIRST_RETRY);
-                        }
-                        service.claim_services(claims).await;
-                    }
-                    () = time::sleep_until(next_full) => {}
-                    _ = resumes.changed(), if resumes.has_changed().is_ok() => {
-                        next_full = time::Instant::now();
-                    }
-                    state = states.recv() => {
-                        // A catalog change can make a running service eligible.
-                        if matches!(state, Err(RecvError::Closed)) {
-                            return;
-                        }
-                        let Some(service) = service.upgrade() else { return };
-                        let current = service.catalog.read().await.revision;
-                        if catalog_revision != Some(current) {
-                            next_full = time::Instant::now();
-                        }
-                    }
-                }
+            if follow(&service, &tracker, jobs, &mut events)
+                .await
+                .is_none()
+            {
+                return;
             }
             tracing::warn!("systemd user manager connection lost; reconnecting");
         }
         time::sleep(RECONNECT_INTERVAL).await;
         if service.strong_count() == 0 {
             return;
+        }
+    }
+}
+
+struct Events {
+    resumes: tokio::sync::watch::Receiver<u64>,
+    states: tokio::sync::broadcast::Receiver<super::StateRevision>,
+}
+
+/// The user-manager connection was lost; reconnect.
+struct Disconnected;
+
+/// Claim services over one user-manager connection until it is lost, or
+/// `None` once the service has stopped.
+async fn follow(
+    service: &Weak<ApplicationService>,
+    tracker: &SystemdTracker,
+    jobs: Option<zbus::proxy::SignalStream<'static>>,
+    events: &mut Events,
+) -> Option<Disconnected> {
+    let mut schedule = RecoverySchedule::new(jobs.is_some());
+    let mut jobs = jobs.map(|jobs| jobs.fuse());
+    let mut catalog_revision = None;
+    let mut next_full = time::Instant::now();
+    loop {
+        if time::Instant::now() >= next_full {
+            let service = service.upgrade()?;
+            let catalog = Arc::clone(&*service.catalog.read().await);
+            catalog_revision = Some(catalog.revision);
+            let recovery = tracker.recover_all(&catalog).await;
+            next_full = time::Instant::now() + schedule.after(recovery.incomplete);
+            service.claim_services(recovery.claims).await;
+        }
+        tokio::select! {
+            job = next_job(&mut jobs) => {
+                // A closed stream means the bus connection is gone.
+                let Some(job) = job else { return Some(Disconnected) };
+                let service = service.upgrade()?;
+                let catalog = Arc::clone(&*service.catalog.read().await);
+                let Recovery { claims, incomplete } = tracker.recover_job(&catalog, &job).await;
+                if incomplete {
+                    next_full = next_full.min(time::Instant::now() + FIRST_RETRY);
+                }
+                service.claim_services(claims).await;
+            }
+            () = time::sleep_until(next_full) => {}
+            _ = events.resumes.changed(), if events.resumes.has_changed().is_ok() => {
+                next_full = time::Instant::now();
+            }
+            state = events.states.recv() => {
+                // A catalog change can make a running service eligible.
+                if matches!(state, Err(RecvError::Closed)) {
+                    return None;
+                }
+                let current = service.upgrade()?.catalog.read().await.revision;
+                if catalog_revision != Some(current) {
+                    next_full = time::Instant::now();
+                }
+            }
         }
     }
 }

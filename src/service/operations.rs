@@ -113,67 +113,50 @@ impl super::ApplicationService {
         owner: Option<String>,
     ) -> anyhow::Result<OperationResult> {
         let request = serde_json::to_value(&params)?;
-        let launchable = matches!(
-            params.action,
-            super::ApplicationAction::Activate
-                | super::ApplicationAction::Launch
-                | super::ApplicationAction::DesktopAction
-        );
+        let launchable = params.action.launches();
         let durable = launchable
+            && super::action::temporary_workspaces_enabled()
             && self
                 .catalog
                 .read()
                 .await
                 .by_id(&params.target_id)
-                .is_some_and(|entry| !entry.launch_only)
-            && std::env::var("SHELLLIST_TEMPORARY_WORKSPACES").as_deref() != Ok("0");
-        let key = params
-            .request_id
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                .is_some_and(|entry| !entry.launch_only);
         if let Some(key) = &params.request_id {
             anyhow::ensure!(
                 key.len() <= 118 && shelllist_daemon_core::workspace_wire::valid_request_id(key),
                 "invalid launch request key"
             );
         }
-        let mut accepted = super::action::operation_result(
+        let key = params
+            .request_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let accepted = super::action::operation_result(
             format!("operation-{key}"),
             &params,
             "accepted",
             "Operation accepted".into(),
             None,
         );
-        if launchable
-            && params.request_id.is_some()
-            && let Some(result) = self.launch_journal.lock().await.lookup(
-                &accepted.id,
-                owner.as_deref(),
-                Some(&request),
-            )?
-        {
-            return Ok(result);
-        }
-        if durable {
+        if durable || (launchable && params.request_id.is_some()) {
+            // A keyed launch replays its recorded result; a durable one is
+            // admitted under the same journal lock that found no record.
             let mut journal = self.launch_journal.lock().await;
             if let Some(result) = journal.lookup(&accepted.id, owner.as_deref(), Some(&request))? {
                 return Ok(result);
             }
-            journal
-                .admit(owner.clone(), request, accepted.clone())
-                .await?;
+            if durable {
+                journal
+                    .admit(owner.clone(), request, accepted.clone())
+                    .await?;
+            }
         }
         // The request key exists before asynchronous context/capability work.
         // Even a lost preparation error is recoverable without replaying launch.
         let action = match self.prepare_action(params).await {
             Ok(action) => action,
-            Err(error) if durable => {
-                accepted.status = "failed".into();
-                accepted.message = error.to_string();
-                accepted.revision += 1;
-                self.launch_journal.lock().await.update(&accepted).await?;
-                return Ok(accepted);
-            }
+            Err(error) if durable => return self.journal_failure(accepted, &error).await,
             Err(error) => return Err(error),
         };
         let service = Arc::clone(self);
@@ -189,12 +172,21 @@ impl super::ApplicationService {
         if let Err(error) = &result
             && durable
         {
-            accepted.status = "failed".into();
-            accepted.message = error.to_string();
-            accepted.revision += 1;
-            self.launch_journal.lock().await.update(&accepted).await?;
+            self.journal_failure(accepted, error).await?;
         }
         result
+    }
+
+    async fn journal_failure(
+        &self,
+        mut accepted: OperationResult,
+        error: &anyhow::Error,
+    ) -> anyhow::Result<OperationResult> {
+        accepted.status = "failed".into();
+        accepted.message = error.to_string();
+        accepted.revision += 1;
+        self.launch_journal.lock().await.update(&accepted).await?;
+        Ok(accepted)
     }
 
     async fn run_operation(&self, action: PreparedAction, mut result: OperationResult) {

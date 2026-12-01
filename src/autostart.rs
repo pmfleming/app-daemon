@@ -96,48 +96,69 @@ fn set_in(
             "autostart entry is externally managed; edit its source configuration"
         );
     }
-    let mut text = match existing(directories, id)? {
+    let text = base_entry(directories, id, source, enabled)?;
+    write_atomically(home, &target, &with_autostart(&text, enabled))
+}
+
+/// The effective entry to rewrite: the highest-priority override, or the
+/// application's own entry when no override exists or, when enabling, the
+/// override carries no launch metadata (a user `Hidden=true` mask may not).
+fn base_entry(
+    directories: &[PathBuf],
+    id: &str,
+    source: &Path,
+    enabled: bool,
+) -> anyhow::Result<String> {
+    let text = match existing(directories, id)? {
         Some(text) => text,
         None => fs::read_to_string(source).context("application desktop entry unavailable")?,
     };
     let entry = parse(id, &text)?;
-    // A user Hidden=true mask may contain no launch metadata at all.
-    if enabled && entry.desktop_entry("Exec").is_none() && !entry.dbus_activatable() {
-        text = fs::read_to_string(source)?;
-        parse(id, &text)?;
+    if !enabled || entry.desktop_entry("Exec").is_some() || entry.dbus_activatable() {
+        return Ok(text);
     }
+    let text = fs::read_to_string(source)?;
+    parse(id, &text)?;
+    Ok(text)
+}
+
+/// Replace the main group's autostart keys, preserving every other line.
+fn with_autostart(text: &str, enabled: bool) -> String {
+    let keys = if enabled {
+        "Hidden=false\nX-GNOME-Autostart-enabled=true\n"
+    } else {
+        "Hidden=true\nX-GNOME-Autostart-enabled=false\n"
+    };
     let mut output = String::new();
     let mut main = false;
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let header = trimmed.starts_with('[') && trimmed.ends_with(']');
+        if header {
             main = trimmed == "[Desktop Entry]";
-            output.push_str(line);
-            output.push('\n');
-            if main {
-                output.push_str(if enabled {
-                    "Hidden=false\nX-GNOME-Autostart-enabled=true\n"
-                } else {
-                    "Hidden=true\nX-GNOME-Autostart-enabled=false\n"
-                });
-            }
-            continue;
-        }
-        if main
-            && trimmed.split_once('=').is_some_and(|(key, _)| {
-                matches!(key.trim(), "Hidden" | "X-GNOME-Autostart-enabled")
-            })
-        {
+        } else if main && is_autostart_key(trimmed) {
             continue;
         }
         output.push_str(line);
         output.push('\n');
+        if header && main {
+            output.push_str(keys);
+        }
     }
+    output
+}
+
+fn is_autostart_key(line: &str) -> bool {
+    line.split_once('=')
+        .is_some_and(|(key, _)| matches!(key.trim(), "Hidden" | "X-GNOME-Autostart-enabled"))
+}
+
+fn write_atomically(home: &Path, target: &Path, contents: &str) -> anyhow::Result<()> {
     fs::create_dir_all(home)?;
     let mut staged = tempfile::NamedTempFile::new_in(home)?;
-    staged.write_all(output.as_bytes())?;
+    staged.write_all(contents.as_bytes())?;
     staged.as_file().sync_all()?;
-    staged.persist(&target)?;
+    staged.persist(target)?;
     fs::File::open(home)?.sync_all()?;
     Ok(())
 }

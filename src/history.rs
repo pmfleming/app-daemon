@@ -431,15 +431,10 @@ impl PendingBuckets {
         while start < timestamp_ms {
             let bucket_start = start - start % BUCKET_MILLISECONDS;
             let end = timestamp_ms.min(bucket_start.saturating_add(BUCKET_MILLISECONDS));
-            if self
-                .resources
-                .get(id)
-                .is_some_and(|p| p.timestamp_ms != bucket_start || p.end_ms != start)
-                && let Some(pending) = self.resources.remove(id)
-                && let Some(point) = pending.finish()
-            {
-                finished.resources.push((id.to_owned(), point));
-            }
+            // A discontinuous sample starts a new bucket.
+            self.finish_resource(id, finished, |p| {
+                p.timestamp_ms != bucket_start || p.end_ms != start
+            });
             let pending = self.resources.entry(id.to_owned()).or_default();
             pending.timestamp_ms = bucket_start;
             pending.add(usage, start - sample_start..end - sample_start, duration_ms);
@@ -448,10 +443,20 @@ impl PendingBuckets {
         }
         // Commit this target's bucket when it ends exactly at the sample.
         // Other expired targets were drained once at the start of the batch.
-        if self.resources.get(id).is_some_and(|pending| {
-            pending.timestamp_ms.saturating_add(BUCKET_MILLISECONDS) <= timestamp_ms
-        }) && let Some(pending) = self.resources.remove(id)
-            && let Some(point) = pending.finish()
+        self.finish_resource(id, finished, |p| {
+            p.timestamp_ms.saturating_add(BUCKET_MILLISECONDS) <= timestamp_ms
+        });
+    }
+
+    /// Move a target's pending resource bucket to `finished` when `done`.
+    fn finish_resource(
+        &mut self,
+        id: &str,
+        finished: &mut FinishedBuckets,
+        done: impl FnOnce(&PendingPoint) -> bool,
+    ) {
+        if self.resources.get(id).is_some_and(done)
+            && let Some(point) = self.resources.remove(id).and_then(PendingPoint::finish)
         {
             finished.resources.push((id.to_owned(), point));
         }
