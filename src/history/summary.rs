@@ -109,13 +109,7 @@ pub(super) fn summarize<'a>(
         }
     }
     HistorySummary {
-        energy_confidence: match confidence {
-            Some(0) => "low",
-            Some(2) => "medium",
-            Some(3) => "high",
-            _ => "unknown",
-        }
-        .into(),
+        energy_confidence: confidence_label(confidence.map(i64::from)).into(),
         window_start_ms: start,
         window_end_ms: end,
         revision: format!("{epoch}:{last}:{count}"),
@@ -271,21 +265,7 @@ pub(super) async fn sql_summary(
     let window_ms = end.saturating_sub(start).max(1);
     let mut metrics = BTreeMap::new();
     for (i, (name, _)) in METRICS.iter().enumerate() {
-        let observed: i64 = row.get(3 + i * 3)?;
-        let total: Option<f64> = row.get(4 + i * 3)?;
-        let peak: Option<f64> = row.get(5 + i * 3)?;
-        let stats = MetricSummary {
-            available: observed > 0,
-            mean: if observed > 0 {
-                total.map(|sum| sum / observed as f64)
-            } else {
-                None
-            },
-            peak,
-            observed_ms: observed.try_into()?,
-            coverage: (observed as f64 / window_ms as f64).min(1.0),
-            ..Default::default()
-        };
+        let stats = metric_summary(&row, 3 + i * 3, window_ms)?;
         metrics.insert((*name).to_owned(), stats.with_total(name));
     }
     Ok(HistorySummary {
@@ -293,13 +273,37 @@ pub(super) async fn sql_summary(
         window_end_ms: end,
         revision: format!("{epoch}:{last}:{count}"),
         weighting: "observed-duration".into(),
-        energy_confidence: match confidence {
-            Some(0) => "low",
-            Some(2) => "medium",
-            Some(3) => "high",
-            _ => "unknown",
-        }
-        .into(),
+        energy_confidence: confidence_label(confidence).into(),
         metrics,
     })
+}
+
+/// One metric's (observed weight, weighted total, peak) columns from `column`.
+fn metric_summary(
+    row: &turso::Row,
+    column: usize,
+    window_ms: u64,
+) -> anyhow::Result<MetricSummary> {
+    let observed: i64 = row.get(column)?;
+    let total: Option<f64> = row.get(column + 1)?;
+    let peak: Option<f64> = row.get(column + 2)?;
+    Ok(MetricSummary {
+        available: observed > 0,
+        mean: total
+            .filter(|_| observed > 0)
+            .map(|sum| sum / observed as f64),
+        peak,
+        observed_ms: observed.try_into()?,
+        coverage: (observed as f64 / window_ms as f64).min(1.0),
+        ..Default::default()
+    })
+}
+
+fn confidence_label(confidence: Option<i64>) -> &'static str {
+    match confidence {
+        Some(0) => "low",
+        Some(2) => "medium",
+        Some(3) => "high",
+        _ => "unknown",
+    }
 }

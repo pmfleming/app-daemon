@@ -18,6 +18,7 @@ use crate::{
 
 use super::identity::{resolve_target, target_window};
 use crate::ownership::Snapshot as OwnershipSnapshot;
+use shelllist_daemon_core::workspace_wire::LaunchTarget;
 
 mod close;
 
@@ -66,7 +67,7 @@ impl PreparedAction {
         preferred_workspace: Option<&str>,
     ) -> Self {
         if params.action.launches()
-            && params.launch_target == shelllist_daemon_core::workspace_wire::LaunchTarget::Default
+            && params.launch_target == LaunchTarget::Default
             && let Some(workspace) = preferred_workspace
         {
             params.workspace_id = Some(workspace.into());
@@ -82,7 +83,6 @@ impl PreparedAction {
         mut self,
         settings: Option<&crate::settings::ApplicationSettings>,
     ) -> anyhow::Result<Self> {
-        use shelllist_daemon_core::workspace_wire::LaunchTarget;
         let regular = self
             .catalog
             .by_id(&self.params.target_id)
@@ -92,38 +92,44 @@ impl PreparedAction {
                 || (regular && self.params.action == ApplicationAction::Launch),
             "workspace override requires a desktop application launch"
         );
-        if self.params.action.launches() && regular {
-            if !temporary_workspaces_enabled() {
-                anyhow::ensure!(
-                    self.params.launch_target != LaunchTarget::New,
-                    "temporary workspace creation disabled"
-                );
-                if self.params.launch_target == LaunchTarget::Default {
-                    return Ok(self);
-                }
-                self.params.workspace_id =
-                    Some(hyprland::ipc().active_workspace().await?.selector()?);
-                return Ok(self);
-            }
-            let Some(context) = super::workspaces::capture().await? else {
-                anyhow::ensure!(
-                    self.params.launch_target == LaunchTarget::Default
-                        && (self.params.action == ApplicationAction::DesktopAction
-                            || !settings.is_some_and(|s| s.new_workspace)),
-                    "matching workspace owner required for this launch target"
-                );
-                return Ok(self);
-            };
-            self.params.workspace_id = super::workspaces::destination(
-                self.params.launch_target.clone(),
-                settings,
-                &context,
-                self.params.action == ApplicationAction::DesktopAction,
-            )
-            .map(|id| id.to_string());
-            self.context = Some(context);
+        if !(self.params.action.launches() && regular) {
+            return Ok(self);
         }
+        if !temporary_workspaces_enabled() {
+            self.params.workspace_id = self.current_workspace().await?;
+            return Ok(self);
+        }
+        let desktop_action = self.params.action == ApplicationAction::DesktopAction;
+        let Some(context) = super::workspaces::capture().await? else {
+            anyhow::ensure!(
+                self.params.launch_target == LaunchTarget::Default
+                    && (desktop_action || !settings.is_some_and(|s| s.new_workspace)),
+                "matching workspace owner required for this launch target"
+            );
+            return Ok(self);
+        };
+        self.params.workspace_id = super::workspaces::destination(
+            self.params.launch_target.clone(),
+            settings,
+            &context,
+            desktop_action,
+        )
+        .map(|id| id.to_string());
+        self.context = Some(context);
         Ok(self)
+    }
+
+    /// Without temporary workspaces only an explicit current-workspace
+    /// target resolves a destination; the default keeps the preference.
+    async fn current_workspace(&self) -> anyhow::Result<Option<String>> {
+        anyhow::ensure!(
+            self.params.launch_target != LaunchTarget::New,
+            "temporary workspace creation disabled"
+        );
+        if self.params.launch_target == LaunchTarget::Default {
+            return Ok(self.params.workspace_id.clone());
+        }
+        Ok(Some(hyprland::ipc().active_workspace().await?.selector()?))
     }
 
     pub(super) fn target_id(&self) -> &str {

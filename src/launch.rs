@@ -194,15 +194,7 @@ async fn activate_dbus(id: &str, action: Option<&str>) -> anyhow::Result<LaunchR
             "org.freedesktop.Application",
         )
         .await?;
-        let startup = std::env::var("DESKTOP_STARTUP_ID").ok();
-        let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
-        let mut platform = std::collections::HashMap::<&str, zbus::Variant<'_>>::new();
-        if let Some(startup) = &startup {
-            platform.insert("desktop-startup-id", startup.as_str().into());
-        }
-        if let Some(token) = &token {
-            platform.insert("activation-token", token.as_str().into());
-        }
+        let platform = platform_data();
         if let Some(action) = action {
             proxy
                 .call::<_, _, ()>(
@@ -226,6 +218,17 @@ async fn activate_dbus(id: &str, action: Option<&str>) -> anyhow::Result<LaunchR
     })
     .await
     .context("desktop D-Bus activation timed out")?
+}
+
+/// Startup-notification and activation tokens inherited from the launcher.
+fn platform_data() -> std::collections::HashMap<&'static str, zbus::Variant<'static>> {
+    [
+        ("desktop-startup-id", "DESKTOP_STARTUP_ID"),
+        ("activation-token", "XDG_ACTIVATION_TOKEN"),
+    ]
+    .into_iter()
+    .filter_map(|(key, variable)| Some((key, std::env::var(variable).ok()?.into())))
+    .collect()
 }
 
 fn activation_address(

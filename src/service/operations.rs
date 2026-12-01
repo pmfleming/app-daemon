@@ -106,6 +106,18 @@ impl OperationRegistry {
     }
 }
 
+/// A caller-chosen launch request key, validated, or a fresh unique one.
+fn launch_key(request_id: Option<&str>) -> anyhow::Result<String> {
+    let Some(key) = request_id else {
+        return Ok(uuid::Uuid::new_v4().to_string());
+    };
+    anyhow::ensure!(
+        key.len() <= 118 && shelllist_daemon_core::workspace_wire::valid_request_id(key),
+        "invalid launch request key"
+    );
+    Ok(key.to_owned())
+}
+
 impl super::ApplicationService {
     pub async fn execute_owned(
         self: &Arc<Self>,
@@ -113,33 +125,15 @@ impl super::ApplicationService {
         owner: Option<String>,
     ) -> anyhow::Result<OperationResult> {
         let request = serde_json::to_value(&params)?;
-        let launchable = params.action.launches();
-        let durable = launchable
-            && super::action::temporary_workspaces_enabled()
-            && self
-                .catalog
-                .read()
-                .await
-                .by_id(&params.target_id)
-                .is_some_and(|entry| !entry.launch_only);
-        if let Some(key) = &params.request_id {
-            anyhow::ensure!(
-                key.len() <= 118 && shelllist_daemon_core::workspace_wire::valid_request_id(key),
-                "invalid launch request key"
-            );
-        }
-        let key = params
-            .request_id
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let durable = self.durable_launch(&params).await;
         let accepted = super::action::operation_result(
-            format!("operation-{key}"),
+            format!("operation-{}", launch_key(params.request_id.as_deref())?),
             &params,
             "accepted",
             "Operation accepted".into(),
             None,
         );
-        if durable || (launchable && params.request_id.is_some()) {
+        if durable || (params.action.launches() && params.request_id.is_some()) {
             // A keyed launch replays its recorded result; a durable one is
             // admitted under the same journal lock that found no record.
             let mut journal = self.launch_journal.lock().await;
@@ -154,27 +148,46 @@ impl super::ApplicationService {
         }
         // The request key exists before asynchronous context/capability work.
         // Even a lost preparation error is recoverable without replaying launch.
-        let action = match self.prepare_action(params).await {
-            Ok(action) => action,
+        let result = match self.prepare_action(params).await {
+            Ok(action) => self.spawn_operation(owner, accepted.clone(), action).await,
             Err(error) if durable => return self.journal_failure(accepted, &error).await,
             Err(error) => return Err(error),
         };
-        let service = Arc::clone(self);
-        let mut operations = self.operations.lock().await;
-        anyhow::ensure!(
-            !self.stopping.load(Ordering::Acquire),
-            "application service is shutting down"
-        );
-        let result = operations.spawn(owner, accepted.clone(), move |result| async move {
-            service.run_operation(action, result).await;
-        });
-        drop(operations);
         if let Err(error) = &result
             && durable
         {
             self.journal_failure(accepted, error).await?;
         }
         result
+    }
+
+    /// A launch of a regular application is journalled before any effect.
+    async fn durable_launch(&self, params: &ExecuteParams) -> bool {
+        params.action.launches()
+            && super::action::temporary_workspaces_enabled()
+            && self
+                .catalog
+                .read()
+                .await
+                .by_id(&params.target_id)
+                .is_some_and(|entry| !entry.launch_only)
+    }
+
+    async fn spawn_operation(
+        self: &Arc<Self>,
+        owner: Option<String>,
+        accepted: OperationResult,
+        action: PreparedAction,
+    ) -> anyhow::Result<OperationResult> {
+        let service = Arc::clone(self);
+        let mut operations = self.operations.lock().await;
+        anyhow::ensure!(
+            !self.stopping.load(Ordering::Acquire),
+            "application service is shutting down"
+        );
+        operations.spawn(owner, accepted, move |result| async move {
+            service.run_operation(action, result).await;
+        })
     }
 
     async fn journal_failure(
