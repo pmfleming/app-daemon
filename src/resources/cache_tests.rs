@@ -11,6 +11,29 @@ use std::{
     sync::Arc,
 };
 
+/// No counter or rate from before a discontinuity becomes a new interval.
+#[track_caller]
+fn assert_rebaselined(usage: &crate::model::ResourceUsage) {
+    assert_eq!(
+        (
+            usage.compute.cpu_percent,
+            usage.compute.gpu_percent,
+            usage.storage.disk_read_bytes,
+            usage.network.network_receive_bytes,
+        ),
+        (0.0, 0.0, 0, 0)
+    );
+}
+
+fn set_rapl(provider: &TestProvider, zone: &std::path::Path, energy: u64) {
+    provider
+        .state
+        .lock()
+        .unwrap()
+        .rapl
+        .insert(zone.into(), (energy, 1_000_000_000));
+}
+
 fn set_process(provider: &TestProvider, start_ticks: u64, bytes: u64, socket: u64) {
     let mut state = provider.state.lock().unwrap();
     state.system_ticks += 100;
@@ -153,45 +176,22 @@ fn identity_changes_resume_and_exit_rebaseline_resource_caches() {
     assert_eq!(reused.compute.memory_bytes, 900);
     assert_eq!(reused.storage.open_file_disk_bytes, 900);
     assert_eq!(reused.network.network_connection_count, 1);
-    assert_eq!(reused.compute.cpu_percent, 0.0);
-    assert_eq!(reused.compute.gpu_percent, 0.0);
-    assert_eq!(reused.storage.disk_read_bytes, 0);
+    assert_rebaselined(&reused);
     assert_eq!(reused.compute.major_faults_per_second, 0.0);
-    assert_eq!(reused.network.network_receive_bytes, 0);
 
     // Resume is another discontinuity: the lower energy counter is not a wrap,
     // and pre-suspend CPU, I/O and socket work must not become a history interval.
-    let zone = std::path::PathBuf::from("package-0");
-    provider
-        .state
-        .lock()
-        .unwrap()
-        .rapl
-        .insert(zone.clone(), (900_000_000, 1_000_000_000));
+    set_rapl(&provider, "package-0".as_ref(), 900_000_000);
     sampler.sample_for_targets(&targets);
     sampler.reset_after_resume();
-    provider
-        .state
-        .lock()
-        .unwrap()
-        .rapl
-        .insert(zone.clone(), (100, 1_000_000_000));
+    set_rapl(&provider, "package-0".as_ref(), 100);
     set_process(&provider, 2, 950, 20);
     let resumed = sampler.sample_for_targets(&targets);
     assert_eq!(resumed.interval_seconds(), 0.0);
     assert_eq!(resumed.system_energy_mwh, 0.0);
     assert_eq!(resumed.energy_source, "unavailable");
-    let usage = resumed.usage_for_roots([42]);
-    assert_eq!(usage.compute.cpu_percent, 0.0);
-    assert_eq!(usage.compute.gpu_percent, 0.0);
-    assert_eq!(usage.storage.disk_read_bytes, 0);
-    assert_eq!(usage.network.network_receive_bytes, 0);
-    provider
-        .state
-        .lock()
-        .unwrap()
-        .rapl
-        .insert(zone, (7_200_100, 1_000_000_000));
+    assert_rebaselined(&resumed.usage_for_roots([42]));
+    set_rapl(&provider, "package-0".as_ref(), 7_200_100);
     let next = sampler.sample_for_targets(&targets);
     assert!(next.interval_seconds() > 0.0);
     assert_eq!(
@@ -204,10 +204,7 @@ fn identity_changes_resume_and_exit_rebaseline_resource_caches() {
     sampler.sample_for_targets(&targets);
     set_process(&provider, 2, 1000, 20);
     let returned = sampler.sample_for_targets(&targets).usage_for_roots([42]);
-    assert_eq!(returned.storage.disk_read_bytes, 0);
-    assert_eq!(returned.compute.cpu_percent, 0.0);
-    assert_eq!(returned.compute.gpu_percent, 0.0);
-    assert_eq!(returned.network.network_receive_bytes, 0);
+    assert_rebaselined(&returned);
     let inactive = sampler
         .sample_for_targets(&HashMap::new())
         .usage_for_roots([42]);

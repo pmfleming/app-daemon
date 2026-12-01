@@ -1,16 +1,21 @@
 use super::{Ownership, Process, process_identity};
 use crate::catalog::Catalog;
+use anyhow::Context;
 use std::collections::HashMap;
 
-fn catalog() -> (tempfile::TempDir, Catalog) {
-    let dir = tempfile::tempdir().unwrap();
+fn catalog() -> anyhow::Result<(tempfile::TempDir, Catalog)> {
+    let dir = tempfile::tempdir()?;
     for id in ["pocket", "audible", "chrome", "other", "shortcut"] {
-        std::fs::write(dir.path().join(format!("{id}.desktop")), format!(
-            "[Desktop Entry]\nType=Application\nName={id}\nExec=true\nX-Shelllist-LaunchOnly={}\n", id == "shortcut"
-        )).unwrap();
+        std::fs::write(
+            dir.path().join(format!("{id}.desktop")),
+            format!(
+                "[Desktop Entry]\nType=Application\nName={id}\nExec=true\nX-Shelllist-LaunchOnly={}\n",
+                id == "shortcut"
+            ),
+        )?;
     }
     let catalog = Catalog::from_paths(vec![dir.path().into()]);
-    (dir, catalog)
+    Ok((dir, catalog))
 }
 
 fn process(parent: u32, start: u64, cgroup: &str) -> Process {
@@ -21,11 +26,24 @@ fn process(parent: u32, start: u64, cgroup: &str) -> Process {
     }
 }
 
+/// `None`: unowned; `Some(None)`: a contained conflict; `Some(Some(id))`: owned.
+#[track_caller]
+fn assert_owner(tracker: &Ownership, identities: &[(u32, u64)], expected: Option<Option<&str>>) {
+    let snapshot = tracker.snapshot();
+    for &identity in identities {
+        assert_eq!(snapshot.target(identity), expected, "{identity:?}");
+    }
+}
+
+const POCKET: Option<Option<&str>> = Some(Some("pocket.desktop"));
+const OTHER: Option<Option<&str>> = Some(Some("other.desktop"));
+
 #[test]
-fn ownership_survives_reparenting_but_expires_on_pid_reuse_and_catalog_removal() {
-    let (_dir, mut catalog) = catalog();
+fn ownership_survives_reparenting_but_expires_on_pid_reuse_and_catalog_removal()
+-> anyhow::Result<()> {
+    let (_dir, mut catalog) = catalog()?;
     let mut tracker = Ownership::default();
-    let (pid, start) = process_identity(std::process::id()).unwrap();
+    let (pid, start) = process_identity(std::process::id()).context("own process identity")?;
     let (root, child) = (pid + 1, pid + 2);
     let mut processes = HashMap::from([
         (root, process(0, 0, "/app-chrome-10.scope")),
@@ -34,36 +52,31 @@ fn ownership_survives_reparenting_but_expires_on_pid_reuse_and_catalog_removal()
     tracker.remember("pocket.desktop", [(root, 0)]);
     tracker.reconcile(&catalog, &processes);
     processes.remove(&root);
-    processes.get_mut(&pid).unwrap().parent = 0;
+    processes.insert(pid, process(0, start, "/app-chrome-10.scope"));
     processes.insert(child, process(pid, start + 1, "/app-chrome-10.scope"));
     tracker.reconcile(&catalog, &processes);
     assert_eq!(
         tracker.snapshot().live_target(pid),
         Some(Some("pocket.desktop"))
     );
-    assert_eq!(
-        tracker.snapshot().target((child, start + 1)),
-        Some(Some("pocket.desktop"))
-    );
-    processes.get_mut(&pid).unwrap().start = start + 2;
+    assert_owner(&tracker, &[(child, start + 1)], POCKET);
+    processes.insert(pid, process(0, start + 2, "/app-chrome-10.scope"));
     tracker.reconcile(&catalog, &processes);
-    assert_eq!(tracker.snapshot().target((pid, start + 2)), None);
+    assert_owner(&tracker, &[(pid, start + 2)], None);
     // A cached claim cannot authorize a different live identity.
     tracker.remember("pocket.desktop", [(pid, start + 2)]);
     tracker.reconcile(&catalog, &processes);
-    assert_eq!(
-        tracker.snapshot().target((pid, start + 2)),
-        Some(Some("pocket.desktop"))
-    );
+    assert_owner(&tracker, &[(pid, start + 2)], POCKET);
     assert_eq!(tracker.snapshot().live_target(pid), None);
     catalog.entries.retain(|entry| entry.id != "pocket.desktop");
     tracker.reconcile(&catalog, &processes);
     assert_eq!(tracker.snapshot().entries().count(), 0);
+    Ok(())
 }
 
 #[test]
-fn reused_parents_do_not_suppress_retained_roots_and_cycles_terminate() {
-    let (_dir, catalog) = catalog();
+fn reused_parents_do_not_suppress_retained_roots_and_cycles_terminate() -> anyhow::Result<()> {
+    let (_dir, catalog) = catalog()?;
     let mut tracker = Ownership::default();
     let mut processes = HashMap::from([
         (10, process(0, 100, "/unidentified")),
@@ -75,34 +88,22 @@ fn reused_parents_do_not_suppress_retained_roots_and_cycles_terminate() {
     processes.insert(12, process(11, 102, "/unidentified"));
     tracker.remember("other.desktop", [(10, 200)]);
     tracker.reconcile(&catalog, &processes);
-    assert_eq!(
-        tracker.snapshot().target((10, 200)),
-        Some(Some("other.desktop"))
-    );
-    for identity in [(11, 101), (12, 102)] {
-        assert_eq!(
-            tracker.snapshot().target(identity),
-            Some(Some("pocket.desktop"))
-        );
-    }
+    assert_owner(&tracker, &[(10, 200)], OTHER);
+    assert_owner(&tracker, &[(11, 101), (12, 102)], POCKET);
     // Malformed same-start ancestry must not loop or overwrite the explicit anchor.
     processes.insert(13, process(11, 101, "/unidentified"));
-    processes.get_mut(&11).unwrap().parent = 13;
-    processes.get_mut(&10).unwrap().parent = 13;
+    processes.insert(11, process(13, 101, "/unidentified"));
+    processes.insert(10, process(13, 200, "/unidentified"));
     tracker.reconcile(&catalog, &processes);
-    assert_eq!(
-        tracker.snapshot().target((13, 101)),
-        Some(Some("pocket.desktop"))
-    );
-    assert_eq!(
-        tracker.snapshot().target((10, 200)),
-        Some(Some("other.desktop"))
-    );
+    assert_owner(&tracker, &[(13, 101)], POCKET);
+    assert_owner(&tracker, &[(10, 200)], OTHER);
+    Ok(())
 }
 
 #[test]
-fn application_boundaries_override_retained_descendants_and_contain_conflicts() {
-    let (_dir, catalog) = catalog();
+fn application_boundaries_override_retained_descendants_and_contain_conflicts() -> anyhow::Result<()>
+{
+    let (_dir, catalog) = catalog()?;
     let mut tracker = Ownership::default();
     let mut processes = HashMap::from([
         (10, process(1, 100, "/app-chrome-10.scope")),
@@ -117,48 +118,31 @@ fn application_boundaries_override_retained_descendants_and_contain_conflicts() 
     tracker.remember("audible.desktop", [(20, 200)]);
     tracker.remember("shortcut.desktop", [(30, 300)]);
     tracker.reconcile(&catalog, &processes);
-    assert_eq!(
-        tracker.snapshot().target((13, 103)),
-        Some(Some("pocket.desktop"))
-    );
-    assert_eq!(
-        tracker.snapshot().target((21, 201)),
-        Some(Some("audible.desktop"))
-    );
-    assert_eq!(tracker.snapshot().target((30, 300)), None);
+    assert_owner(&tracker, &[(13, 103)], POCKET);
+    assert_owner(&tracker, &[(21, 201)], Some(Some("audible.desktop")));
+    assert_owner(&tracker, &[(30, 300)], None);
 
-    processes.get_mut(&11).unwrap().cgroup = Some("/app-other@456.service".into());
+    processes.insert(11, process(10, 101, "/app-other@456.service"));
     tracker.reconcile(&catalog, &processes);
-    for pid in [11, 12, 13] {
-        assert_eq!(
-            tracker.snapshot().target((pid, processes[&pid].start)),
-            None
-        );
-    }
+    assert_owner(&tracker, &[(11, 101), (12, 102), (13, 103)], None);
     // Reparenting below a newly discovered foreign process is a boundary too.
     processes.insert(40, process(1, 99, "/app-other@456.service"));
-    processes.get_mut(&11).unwrap().cgroup = Some("/app-chrome-10.scope".into());
+    processes.insert(11, process(10, 101, "/app-chrome-10.scope"));
     tracker.reconcile(&catalog, &processes);
-    processes.get_mut(&12).unwrap().parent = 40;
+    processes.insert(12, process(40, 102, "/unidentified"));
     tracker.reconcile(&catalog, &processes);
-    assert_eq!(tracker.snapshot().target((12, 102)), None);
-    assert_eq!(tracker.snapshot().target((13, 103)), None);
+    assert_owner(&tracker, &[(12, 102), (13, 103)], None);
 
-    processes.get_mut(&11).unwrap().cgroup = Some("/app-other@456.service".into());
+    processes.insert(11, process(10, 101, "/app-other@456.service"));
     tracker.remember("other.desktop", [(20, 200)]);
     processes.insert(22, process(21, 202, "/app-chrome-10.scope"));
     tracker.reconcile(&catalog, &processes);
-    for (pid, start) in [(20, 200), (21, 201), (22, 202)] {
-        assert_eq!(tracker.snapshot().target((pid, start)), Some(None));
-    }
+    assert_owner(&tracker, &[(20, 200), (21, 201), (22, 202)], Some(None));
     tracker.remember("other.desktop", [(10, 100)]);
     tracker.reconcile(&catalog, &processes);
-    assert_eq!(
-        tracker.snapshot().target((11, 101)),
-        None,
-        "conflicts stop at independent units"
-    );
-    assert_eq!(tracker.snapshot().target((12, 102)), None);
+    // Conflicts stop at independent units.
+    assert_owner(&tracker, &[(11, 101), (12, 102)], None);
+    Ok(())
 }
 
 #[test]

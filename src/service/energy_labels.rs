@@ -66,7 +66,63 @@ fn energy_label(mwh: f64) -> String {
 }
 #[cfg(test)]
 mod tests {
-    use super::energy_label;
+    use super::{energy_label, overview};
+    use crate::history::EnergyTotal;
+
+    #[test]
+    fn overview_ranks_by_energy_then_id_and_falls_back_to_the_target_id() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("known.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Known\nIcon=known\nExec=known\n",
+        )?;
+        let catalog = crate::catalog::Catalog::from_paths(vec![directory.path().into()]);
+        let total = |id: &str, energy_mwh, confidence: &str| EnergyTotal {
+            target_id: id.into(),
+            energy_mwh,
+            energy_source: "rapl".into(),
+            energy_confidence: confidence.into(),
+        };
+        let totals = vec![
+            total("zed.desktop", 300.0, "estimated"),
+            total("known.desktop", 900.0, "measured"),
+            total("other.desktop", 300.0, "measured"),
+        ];
+        let result = overview(totals, &catalog, 1, 2, 2);
+        let ranked: Vec<_> = result
+            .applications
+            .iter()
+            .map(|app| {
+                (
+                    app.target_id.as_str(),
+                    app.name.as_str(),
+                    app.icon.as_str(),
+                    app.share,
+                )
+            })
+            .collect();
+        assert_eq!(
+            ranked,
+            [
+                ("known.desktop", "Known", "known", 0.6),
+                ("other.desktop", "other.desktop", "", 0.2)
+            ]
+        );
+        assert_eq!(
+            (
+                result.total_energy_label.as_str(),
+                result.energy_source.as_str(),
+                result.energy_confidence.as_str()
+            ),
+            ("1.50 Wh", "rapl", "mixed")
+        );
+        assert_eq!(
+            overview(Vec::new(), &catalog, 1, 2, 0).energy_source,
+            "unavailable"
+        );
+        Ok(())
+    }
+
     #[test]
     fn units_change_only_at_one_wh_and_unknown_is_not_zero() {
         for (value, expected) in [
