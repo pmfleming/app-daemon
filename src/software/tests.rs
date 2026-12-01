@@ -356,7 +356,13 @@ fn turso_roundtrip_retry_removals_and_pristine_identity() -> Result<()> {
     assert_eq!(std::fs::read(&legacy)?, b"invalid legacy file");
     let invalid = root.path().join("catalog/not-a-catalog.db");
     std::fs::write(&invalid, b"not a database")?;
-    assert!(store::Store::open(&invalid).is_err());
-    assert_eq!(std::fs::read(&invalid)?, b"not a database");
+    // Rejected contents are preserved aside, never opened or reset in place.
+    let error = store::Store::open(&invalid).err().unwrap();
+    let moved = &error
+        .downcast_ref::<crate::store_recovery::Quarantined>()
+        .unwrap()
+        .files;
+    assert!(!invalid.exists());
+    assert_eq!(std::fs::read(&moved[0])?, b"not a database");
     Ok(())
 }

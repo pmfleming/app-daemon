@@ -8,7 +8,7 @@ async fn shutdown_drains_sampling_and_serializes_final_save_after_older_writers(
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("history.json");
     let service = ApplicationService::build(false);
-    *service.history.lock().await = HistoryStore::load(Some(path.clone()));
+    *service.history.lock().await = HistoryStore::load(Some(path.clone())).into();
     let t = now_milliseconds() / 15_000 * 15_000 - 60_000;
     service
         .history
@@ -44,7 +44,7 @@ async fn shutdown_drains_sampling_and_serializes_final_save_after_older_writers(
     old_writer.flush(false)?;
     drop(old_writer);
     time::timeout(Duration::from_secs(2), shutdown).await??;
-    *service.history.lock().await = HistoryStore::load(None);
+    *service.history.lock().await = HistoryStore::load(None).into();
     let mut loaded = HistoryStore::load(Some(path));
     assert_eq!(
         loaded
@@ -120,7 +120,7 @@ async fn cancelled_history_caller_does_not_release_the_running_worker() -> anyho
 async fn shutdown_rejects_prepared_actions_waiting_for_admission() {
     use futures::{pin_mut, poll};
     let service = ApplicationService::build(false);
-    *service.history.lock().await = HistoryStore::load(None);
+    *service.history.lock().await = HistoryStore::load(None).into();
     let request = service.request_permit().await.unwrap();
     let mut events = service.subscribe_operations();
     let registry = service.operations.lock().await;

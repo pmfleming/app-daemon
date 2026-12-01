@@ -1,8 +1,12 @@
 //! A pristine Turso store, owned exclusively by app-daemon. No JSON import,
 //! automatic schema upgrade, reset, or second writer. All writes are atomic.
+//! A store whose contents are rejected is moved aside while still owned.
 use super::Snapshot;
 use crate::settings::{ApplicationSettings, SettingsStore};
-use anyhow::{Context, Result, ensure};
+use crate::store_recovery::{
+    ContentsContext, OpenFailure, SIDECARS, StoreBusy, quarantine, sidecar,
+};
+use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -16,14 +20,9 @@ pub(crate) struct Store {
     connection: turso::Connection,
     _database: turso::Database,
     _file: File,
-    _ownership: File,
+    _ownership: Option<File>,
     path: PathBuf,
     blocked: bool,
-}
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    name.into()
 }
 fn private_file(path: &Path, create: bool, exclusive: bool) -> Result<File> {
     let file = OpenOptions::new()
@@ -65,7 +64,23 @@ impl Store {
         let ownership = private_file(&sidecar(path, ".lock"), true, false)?;
         ownership
             .try_lock()
-            .context("catalog already owned by another process")?;
+            .map_err(|error| anyhow::Error::new(error).context(StoreBusy))?;
+        match Self::open_owned(path).await {
+            Ok(mut store) => {
+                store._ownership = Some(ownership);
+                Ok(store)
+            }
+            Err(OpenFailure::Contents(error)) => {
+                let quarantined = quarantine(path).with_context(|| {
+                    format!("unreadable catalog could not be moved aside: {error:#}")
+                })?;
+                drop(ownership);
+                Err(error.context(quarantined))
+            }
+            Err(OpenFailure::Other(error)) => Err(error),
+        }
+    }
+    async fn open_owned(path: &Path) -> Result<Self, OpenFailure> {
         let (file, fresh) = match private_file(path, false, true) {
             Ok(file) => (file, true),
             Err(error)
@@ -75,15 +90,19 @@ impl Store {
             {
                 (private_file(path, false, false)?, false)
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
-        ensure!(
-            fresh || file.metadata()?.len() > 0 || sidecar(path, "-wal").try_exists()?,
-            "preexisting empty catalog; use a pristine database path"
-        );
-        for suffix in ["-wal", "-shm"] {
+        if !(fresh || file.metadata()?.len() > 0 || sidecar(path, "-wal").try_exists()?) {
+            return Err(anyhow!(
+                "preexisting empty catalog; use a pristine database path"
+            ))
+            .contents();
+        }
+        for suffix in SIDECARS {
             if fs::symlink_metadata(sidecar(path, suffix)).is_ok() {
-                ensure!(!fresh, "orphaned catalog sidecar");
+                if fresh {
+                    return Err(anyhow!("orphaned catalog sidecar")).contents();
+                }
                 private_file(&sidecar(path, suffix), false, false)?;
             }
         }
@@ -91,21 +110,27 @@ impl Store {
             .with_io(turso::IoBackend::Syscall)
             .experimental_multiprocess_wal(true)
             .build()
-            .await?;
+            .await
+            .contents()?;
         let held = file.metadata()?;
         let opened = fs::symlink_metadata(path)?;
-        ensure!(
-            opened.is_file() && opened.ino() == held.ino() && opened.dev() == held.dev(),
-            "catalog changed while opening"
-        );
+        if !(opened.is_file() && opened.ino() == held.ino() && opened.dev() == held.dev()) {
+            return Err(anyhow!("catalog changed while opening").into());
+        }
         let mut store = Self {
-            connection: database.connect()?,
+            connection: database.connect().contents()?,
             _database: database,
             _file: file,
-            _ownership: ownership,
+            _ownership: None,
             path: path.into(),
             blocked: false,
         };
+        store.initialize(fresh).await.contents()?;
+        store.harden()?;
+        Ok(store)
+    }
+    async fn initialize(&mut self, fresh: bool) -> Result<()> {
+        let store = self;
         store
             .connection
             .busy_timeout(std::time::Duration::from_secs(5))?;
@@ -153,8 +178,7 @@ impl Store {
                 .query("SELECT id,payload FROM worker_observation LIMIT 0", ())
                 .await?;
         }
-        store.harden()?;
-        Ok(store)
+        Ok(())
     }
     async fn integer(&self, sql: &str) -> Result<i64> {
         Ok(self
@@ -165,6 +189,16 @@ impl Store {
             .await?
             .context("missing scalar")?
             .get(0)?)
+    }
+    /// Move this store aside after its rows were rejected. Every handle is
+    /// closed first, and the ownership lock is released only afterwards.
+    pub(crate) fn quarantine(mut self) -> Result<crate::store_recovery::Quarantined> {
+        let ownership = self._ownership.take();
+        let path = std::mem::take(&mut self.path);
+        drop(self);
+        let moved = quarantine(&path);
+        drop(ownership);
+        moved
     }
     fn healthy(&self) -> Result<()> {
         ensure!(

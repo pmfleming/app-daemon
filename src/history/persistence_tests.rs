@@ -341,12 +341,44 @@ fn range_queries_use_indexes() -> anyhow::Result<()> {
 fn unsafe_incompatible_and_corrupt_stores_fail_closed_and_legacy_json_is_untouched()
 -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    // Rejected contents are never opened, repaired or reset in place; they are
+    // preserved byte for byte beside the store so the next start is pristine.
+    let aside = |path: &std::path::Path| -> anyhow::Result<Vec<u8>> {
+        let prefix = format!(
+            "{}.unreadable-",
+            path.file_name().unwrap().to_str().unwrap()
+        );
+        let moved = std::fs::read_dir(path.parent().unwrap())?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .find(|moved| {
+                moved
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(&prefix)
+            })
+            .ok_or_else(|| anyhow::anyhow!("{} was not moved aside", path.display()))?;
+        assert!(!path.exists());
+        Ok(std::fs::read(moved)?)
+    };
+    let quarantined = |error: anyhow::Error| {
+        assert!(
+            error
+                .downcast_ref::<crate::store_recovery::Quarantined>()
+                .is_some(),
+            "{error:#}"
+        );
+    };
     let dir = tempfile::tempdir()?;
     let legacy = dir.path().join("resource-history-v1.json");
     std::fs::write(&legacy, b"old even if corrupt")?;
     let path = dir.path().join("resource-history-turso-v1.db");
     let store = HistoryStore::open(&path)?;
     assert!(HistoryStore::open(&path).is_err(), "only one owner");
+    assert!(path.exists(), "an owned store is never moved aside");
     assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
     assert_eq!(dir.path().metadata()?.permissions().mode() & 0o777, 0o700);
     drop(store);
@@ -354,15 +386,16 @@ fn unsafe_incompatible_and_corrupt_stores_fail_closed_and_legacy_json_is_untouch
     let link = dir.path().join("link.db");
     std::os::unix::fs::symlink(&path, &link)?;
     assert!(HistoryStore::open(&link).is_err());
+    assert!(link.symlink_metadata()?.file_type().is_symlink() && path.exists());
     let empty = dir.path().join("empty.db");
     std::fs::write(&empty, b"")?;
-    assert!(HistoryStore::open(&empty).is_err());
-    assert_eq!(empty.metadata()?.len(), 0);
+    quarantined(HistoryStore::open(&empty).err().unwrap());
+    assert!(aside(&empty)?.is_empty());
     let bad = dir.path().join("bad.db");
     let bad_bytes = vec![b'x'; 4096];
     std::fs::write(&bad, &bad_bytes)?;
-    assert!(HistoryStore::open(&bad).is_err());
-    assert_eq!(std::fs::read(&bad)?, bad_bytes);
+    quarantined(HistoryStore::open(&bad).err().unwrap());
+    assert_eq!(aside(&bad)?, bad_bytes);
     let store = HistoryStore::open(&path)?;
     block_on(
         store
@@ -371,7 +404,8 @@ fn unsafe_incompatible_and_corrupt_stores_fail_closed_and_legacy_json_is_untouch
             .execute("PRAGMA user_version=99", ()),
     )?;
     drop(store);
-    assert!(HistoryStore::open(&path).is_err());
+    quarantined(HistoryStore::open(&path).err().unwrap());
+    aside(&path)?;
     Ok(())
 }
 

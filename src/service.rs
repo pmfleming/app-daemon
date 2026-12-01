@@ -16,7 +16,7 @@ use tokio::{
 
 use crate::{
     catalog::Catalog,
-    history::{HistoryStore, now_milliseconds},
+    history::{History, now_milliseconds},
     hyprland::Snapshot,
     model::{
         ApplicationEnergyOverview, ApplicationPage, ApplicationResourceHistory, OperationResult,
@@ -25,6 +25,8 @@ use crate::{
     settings::{ApplicationSettings, SettingsStore},
 };
 
+#[cfg(test)]
+use crate::history::HistoryStore;
 mod action;
 #[cfg(feature = "benchmarks")]
 pub(crate) mod benchmarks;
@@ -72,7 +74,7 @@ pub struct ApplicationService {
     query_slots: Arc<Semaphore>,
     ownership: Arc<StdMutex<crate::ownership::Ownership>>,
     ownership_refresh: Arc<Mutex<()>>,
-    history: Arc<Mutex<HistoryStore>>,
+    history: Arc<Mutex<History>>,
     // When both are needed, acquire settings before resources. Tokio's fair
     // RwLocks can deadlock even readers when writers queue between acquisitions.
     settings: Arc<RwLock<Arc<SettingsStore>>>,
@@ -99,27 +101,16 @@ pub struct ApplicationService {
 
 impl ApplicationService {
     pub async fn new() -> anyhow::Result<Arc<Self>> {
-        let history = tokio::task::spawn_blocking(HistoryStore::open_default).await??;
+        // Unreadable persisted state degrades its feature; the launcher starts.
+        let history = tokio::task::spawn_blocking(History::open_default).await?;
         let (cache, settings, catalog) = tokio::task::spawn_blocking(|| {
-            let path = shelllist_daemon_core::resolve_xdg_path(
-                shelllist_daemon_core::XdgRoot::State,
-                "app-daemon",
-                std::path::Path::new("software-catalog-turso-v1.db"),
-            )
-            .ok_or_else(|| anyhow::anyhow!("application catalog state directory unavailable"))?;
-            let store = crate::software::store::Store::open(&path)?;
-            let settings = store.settings()?;
-            let observations = store.observations()?;
             let worker = std::env::var_os("APP_DAEMON_UPDATE_WORKER")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| "/run/current-system/sw/bin/update-worker".into());
-            Ok::<_, anyhow::Error>((
-                crate::software::Cache::new(store, observations, worker),
-                settings,
-                Catalog::load(),
-            ))
+            let (cache, settings) = open_software_catalog(software_catalog_path(), worker);
+            (cache, settings, Catalog::load())
         })
-        .await??;
+        .await?;
         Ok(Self::build_with_catalog(
             true,
             history,
@@ -146,7 +137,7 @@ impl ApplicationService {
     fn build_with_history(trackers: bool, history: HistoryStore) -> Arc<Self> {
         Self::build_with_catalog(
             trackers,
-            history,
+            history.into(),
             None,
             SettingsStore::default(),
             Catalog::default(),
@@ -154,7 +145,7 @@ impl ApplicationService {
     }
     fn build_with_catalog(
         trackers: bool,
-        history: HistoryStore,
+        history: History,
         software: Option<crate::software::Cache>,
         settings: SettingsStore,
         catalog: Catalog,
@@ -639,6 +630,58 @@ impl ApplicationService {
     }
 }
 
+fn software_catalog_path() -> anyhow::Result<std::path::PathBuf> {
+    shelllist_daemon_core::resolve_xdg_path(
+        shelllist_daemon_core::XdgRoot::State,
+        "app-daemon",
+        std::path::Path::new("software-catalog-turso-v1.db"),
+    )
+    .ok_or_else(|| anyhow::anyhow!("application catalog state directory unavailable"))
+}
+
+/// Open the software catalog store, or compose it in memory for this run.
+fn open_software_catalog(
+    path: anyhow::Result<std::path::PathBuf>,
+    worker: std::path::PathBuf,
+) -> (crate::software::Cache, SettingsStore) {
+    match path.and_then(|path| open_software_store(&path)) {
+        Ok((store, settings, observations)) => (
+            crate::software::Cache::new(store, observations, worker),
+            settings,
+        ),
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "software catalog store disabled");
+            let reason = format!("software catalog store unavailable: {error:#}");
+            (
+                crate::software::Cache::degraded(reason, worker),
+                SettingsStore::default(),
+            )
+        }
+    }
+}
+
+fn open_software_store(
+    path: &std::path::Path,
+) -> anyhow::Result<(
+    crate::software::store::Store,
+    SettingsStore,
+    crate::software::Observations,
+)> {
+    use crate::software::store::Store;
+    let store = crate::store_recovery::retry_busy(|| Store::open(path))?;
+    // Rows this version cannot decode are unreadable contents as well.
+    match store
+        .settings()
+        .and_then(|settings| Ok((settings, store.observations()?)))
+    {
+        Ok((settings, observations)) => Ok((store, settings, observations)),
+        Err(error) => Err(match store.quarantine() {
+            Ok(moved) => error.context(moved),
+            Err(failed) => error.context(format!("could not be moved aside: {failed:#}")),
+        }),
+    }
+}
+
 const ACTIVE_RESOURCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 // Without a recent query, history/energy request or launch nobody watches the
 // live values. Cumulative CPU/IO/energy counters stay exact over a longer
@@ -867,6 +910,8 @@ const fn default_energy_limit() -> usize {
     20
 }
 
+#[cfg(test)]
+mod degraded_tests;
 #[cfg(test)]
 mod shutdown_tests;
 #[cfg(test)]

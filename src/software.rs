@@ -239,7 +239,9 @@ pub(crate) async fn read_worker(path: &Path) -> Result<Observations> {
 }
 
 pub(crate) struct Cache {
-    pub store: store::Store,
+    /// The reason when the store could not be opened: the catalog is composed
+    /// in memory for this run and preference changes are refused.
+    store: Result<store::Store, String>,
     pub observations: Observations,
     pub attempted: Option<Instant>,
     pub worker: std::path::PathBuf,
@@ -254,8 +256,19 @@ impl Cache {
         worker: std::path::PathBuf,
     ) -> Self {
         Self {
-            store,
+            store: Ok(store),
             observations,
+            attempted: None,
+            worker,
+            current: None,
+        }
+    }
+
+    /// An in-memory catalog for a run whose store could not be opened.
+    pub(crate) fn degraded(reason: String, worker: std::path::PathBuf) -> Self {
+        Self {
+            store: Err(reason),
+            observations: Observations::default(),
             attempted: None,
             worker,
             current: None,
@@ -269,29 +282,47 @@ impl Cache {
         catalog: &Catalog,
         settings: &SettingsStore,
     ) -> Result<Snapshot> {
-        let next = compose(catalog, settings, &self.observations);
+        let mut next = compose(catalog, settings, &self.observations);
+        let store = match &mut self.store {
+            Ok(store) => store,
+            Err(reason) => {
+                // Report the degradation through the catalog's existing error.
+                next.error = Some(match next.error {
+                    Some(error) => format!("{reason}; {error}"),
+                    None => reason.clone(),
+                });
+                return Ok(match &self.current {
+                    Some(current) if current.revision == next.revision => current.clone(),
+                    _ => self.current.insert(next).clone(),
+                });
+            }
+        };
         if self.current.is_none() {
-            self.current = self.store.snapshot()?;
+            self.current = store.snapshot()?;
         }
         match &self.current {
             Some(current) if current.revision == next.revision => Ok(current.clone()),
             _ => {
-                self.store.replace(&next, None, &self.observations)?;
+                store.replace(&next, None, &self.observations)?;
                 self.current = Some(next.clone());
                 Ok(next)
             }
         }
     }
 
-    /// Persist a settings change together with its composed snapshot.
+    /// Persist a settings change together with its composed snapshot. Without
+    /// a store the change is refused rather than acknowledged and then lost.
     pub(crate) fn replace(
         &mut self,
         catalog: &Catalog,
         settings: &SettingsStore,
     ) -> Result<Snapshot> {
+        let store = self
+            .store
+            .as_mut()
+            .map_err(|reason| anyhow::anyhow!("{reason}; preferences cannot be saved"))?;
         let snapshot = compose(catalog, settings, &self.observations);
-        self.store
-            .replace(&snapshot, Some(settings), &self.observations)?;
+        store.replace(&snapshot, Some(settings), &self.observations)?;
         self.current = Some(snapshot.clone());
         Ok(snapshot)
     }

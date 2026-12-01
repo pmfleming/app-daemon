@@ -11,7 +11,7 @@ use tokio::{sync::oneshot, task::AbortHandle};
 const MAX_ACTIVE: usize = 128;
 const MAX_ACTIVE_PER_OWNER: usize = 32;
 const MAX_RECENT: usize = 256;
-const RETENTION: Duration = Duration::from_secs(15 * 60);
+pub(super) const RETENTION: Duration = Duration::from_secs(15 * 60);
 
 struct OperationTask {
     abort: AbortHandle,

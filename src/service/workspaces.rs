@@ -105,9 +105,34 @@ struct Record {
     result: OperationResult,
     reservation: Option<Create>,
     receipt: Option<Value>,
+    /// Dispatch evidence while a launch may still be starting; dropped once
+    /// the launch settles, since recovery never reads it.
     #[serde(default)]
     baseline: Option<Value>,
+    /// When the result became terminal; retained for idempotent lookups and
+    /// lease recovery for as long as operation status itself.
+    #[serde(default)]
+    settled_at_ms: Option<u64>,
 }
+
+impl Record {
+    fn settle(&mut self, now_ms: u64) {
+        if settled(&self.result) {
+            self.baseline = None;
+            self.settled_at_ms.get_or_insert(now_ms);
+        }
+    }
+}
+
+fn settled(result: &OperationResult) -> bool {
+    !matches!(result.status.as_str(), "accepted" | "running")
+}
+
+/// Settled records stay as long as `RecentResults` keeps operation status:
+/// idempotent request keys, owner lookups, and startup lease recovery (for a
+/// release reply lost by a crash shortly after settling) all fit inside it.
+const SETTLED_RETENTION_MS: u64 = super::operations::RETENTION.as_millis() as u64;
+const MAX_RECORDS: usize = 4096;
 
 #[derive(Serialize, Deserialize)]
 struct Journal {
@@ -127,29 +152,49 @@ impl Journal {
             },
         };
         ensure!(
-            journal.version == 1 && journal.session == session && journal.records.len() <= 4096,
+            journal.version == 1
+                && journal.session == session
+                && journal.records.len() <= MAX_RECORDS,
             "invalid launch journal"
         );
+        let now = crate::history::now_milliseconds();
         for record in journal.records.values_mut() {
-            if matches!(record.result.status.as_str(), "accepted" | "running") {
+            if !settled(&record.result) {
                 record.result.status = "unknown".into();
                 record.result.message = "Daemon restarted; launch outcome may be indeterminate. Inspect windows; do not automatically relaunch.".into();
                 record.result.revision += 1;
             }
+            // Journals written before retention existed settle on this start.
+            record.settle(now);
         }
         Ok(journal)
     }
+
+    fn prune(&mut self, now_ms: u64) {
+        self.records.retain(|_, record| {
+            record
+                .settled_at_ms
+                .is_none_or(|at| now_ms.saturating_sub(at) < SETTLED_RETENTION_MS)
+        });
+    }
 }
 
+/// The in-memory journal is authoritative; the file is its durable copy.
+/// After a failed write the file may lag behind (or, for an ambiguous atomic
+/// replace, be either version), so `dirty` fences further admission: the next
+/// admission first rewrites the whole journal and is refused while that still
+/// fails. A failed admission is removed from memory again, so no lookup can
+/// report an operation that never ran. Unlike a permanent poison flag, one
+/// transient write failure (a full runtime directory, an interrupted rename)
+/// no longer disables durable launches until the compositor session restarts.
 #[derive(Default)]
 pub(super) struct LaunchJournal {
     loaded: Option<(PathBuf, Journal)>,
-    poisoned: bool,
+    dirty: bool,
 }
 
 impl LaunchJournal {
     fn load(&mut self) -> Result<&mut Journal> {
-        ensure!(!self.poisoned, "launch journal unavailable until restart");
         if self.loaded.is_none() {
             let client = shelllist_hyprland::Client::default();
             let session = client
@@ -167,20 +212,31 @@ impl LaunchJournal {
     }
 
     async fn save(&mut self) -> Result<()> {
-        ensure!(!self.poisoned, "launch journal unavailable");
-        let (path, journal) = self.loaded.as_ref().context("launch journal not loaded")?;
+        // Until this write succeeds the file may not reflect memory.
+        self.dirty = true;
+        let (path, journal) = self.loaded.as_mut().context("launch journal not loaded")?;
+        journal.prune(crate::history::now_milliseconds());
         let bytes = serde_json::to_vec(journal)?;
         ensure!(bytes.len() <= 16 * 1024 * 1024, "launch journal full");
-        if let Err(error) = shelllist_daemon_tokio::write_bytes_atomic_async(
+        shelllist_daemon_tokio::write_bytes_atomic_async(
             path.clone(),
             bytes,
             AtomicFilePolicy::PRIVATE,
         )
         .await
-        {
-            self.poisoned = true;
-            return Err(error);
-        }
+        .context("launch journal write failed; it is retried before the next launch")?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn mutate(&mut self, id: &str, change: impl FnOnce(&mut Record)) -> Result<()> {
+        let record = self
+            .load()?
+            .records
+            .get_mut(id)
+            .context("launch not admitted")?;
+        change(record);
+        record.settle(crate::history::now_milliseconds());
         Ok(())
     }
 
@@ -212,11 +268,18 @@ impl LaunchJournal {
         request: Value,
         result: OperationResult,
     ) -> Result<()> {
+        self.load()?;
+        if self.dirty {
+            // Never admit a launch on top of state that is not yet durable.
+            self.save().await?;
+        }
         let journal = self.load()?;
+        journal.prune(crate::history::now_milliseconds());
         ensure!(
-            journal.records.len() < 4096,
+            journal.records.len() < MAX_RECORDS,
             "launch journal admission limit reached"
         );
+        let id = result.id.clone();
         ensure!(
             !journal.records.contains_key(&result.id),
             "duplicate launch operation"
@@ -230,17 +293,21 @@ impl LaunchJournal {
                 reservation: None,
                 receipt: None,
                 baseline: None,
+                settled_at_ms: None,
             },
         );
-        self.save().await
+        let saved = self.save().await;
+        if saved.is_err()
+            && let Some((_, journal)) = self.loaded.as_mut()
+        {
+            // Refused: no later lookup may report it as accepted.
+            journal.records.remove(&id);
+        }
+        saved
     }
 
     pub async fn reserve(&mut self, id: &str, request: Create) -> Result<()> {
-        self.load()?
-            .records
-            .get_mut(id)
-            .context("launch not admitted")?
-            .reservation = Some(request);
+        self.mutate(id, |record| record.reservation = Some(request))?;
         self.save().await
     }
 
@@ -250,20 +317,12 @@ impl LaunchJournal {
         receipt: &crate::launch::LaunchReceipt,
     ) -> Result<()> {
         let value = json!({"launch":receipt, "unit":receipt.unit, "roots":receipt.ownership_roots().collect::<Vec<_>>()});
-        self.load()?
-            .records
-            .get_mut(id)
-            .context("launch not admitted")?
-            .receipt = Some(value);
+        self.mutate(id, |record| record.receipt = Some(value))?;
         self.save().await
     }
 
     pub async fn handoff(&mut self, id: &str, baseline: Value) -> Result<()> {
-        self.load()?
-            .records
-            .get_mut(id)
-            .context("launch not admitted")?
-            .baseline = Some(baseline);
+        self.mutate(id, |record| record.baseline = Some(baseline))?;
         self.save().await
     }
 
@@ -276,6 +335,7 @@ impl LaunchJournal {
             return Ok(());
         };
         record.result = result.clone();
+        record.settle(crate::history::now_milliseconds());
         self.save().await
     }
 
@@ -333,7 +393,7 @@ mod tests {
         let loaded = Journal::read(&path, "test-session").unwrap();
         LaunchJournal {
             loaded: Some((path, loaded)),
-            poisoned: false,
+            dirty: false,
         }
     }
 
@@ -399,15 +459,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_persistence_fences_further_admission() {
+    async fn failed_persistence_fences_admission_until_the_journal_is_written_again() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("launches.json");
         let mut owner = journal(path.clone());
+        let mut other = accepted();
+        other.id = "operation-other".into();
+        owner.admit(None, json!({}), other).await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // An unwritable journal refuses the launch, and forgets the refusal.
         std::fs::create_dir(&path).unwrap();
         assert!(owner.admit(None, json!({}), accepted()).await.is_err());
-        assert!(owner.poisoned);
-        std::fs::remove_dir(&path).unwrap();
+        assert!(owner.dirty);
+        assert!(owner.lookup("operation-key", None, None).unwrap().is_none());
+        // While the earlier state is still not durable, nothing is admitted.
         assert!(owner.admit(None, json!({}), accepted()).await.is_err());
+        // Once writable again, the next admission first persists every earlier
+        // change, then proceeds: no daemon or compositor restart is needed.
+        std::fs::remove_dir(&path).unwrap();
+        owner.admit(None, json!({}), accepted()).await.unwrap();
+        assert!(!owner.dirty);
+        let restarted = Journal::read(&path, "test-session").unwrap();
+        assert!(restarted.records.contains_key("operation-other"));
+        assert!(restarted.records.contains_key("operation-key"));
+    }
+
+    #[tokio::test]
+    async fn settled_launches_drop_their_baseline_and_expire_with_operation_status() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("launches.json");
+        let mut owner = journal(path.clone());
+        let mut running = accepted();
+        running.id = "operation-running".into();
+        owner.admit(None, json!({}), running).await.unwrap();
+        owner.admit(None, json!({}), accepted()).await.unwrap();
+        owner
+            .handoff("operation-key", json!({"windows": ["0x1"]}))
+            .await
+            .unwrap();
+        let mut completed = accepted();
+        completed.status = "completed".into();
+        owner.update(&completed).await.unwrap();
+        let record = &Journal::read(&path, "test-session").unwrap().records["operation-key"];
+        assert!(record.baseline.is_none());
+        let settled = record.settled_at_ms.unwrap();
+        // Status lookups and request keys stay valid for the retention window.
+        let journal = &mut owner.loaded.as_mut().unwrap().1;
+        journal.prune(settled + SETTLED_RETENTION_MS - 1);
+        assert!(journal.records.contains_key("operation-key"));
+        journal.prune(settled + SETTLED_RETENTION_MS);
+        assert!(!journal.records.contains_key("operation-key"));
+        // An unsettled launch is never pruned.
+        assert!(journal.records.contains_key("operation-running"));
+        journal.prune(u64::MAX);
+        assert!(journal.records.contains_key("operation-running"));
+        // Journals from before retention existed settle on load, not expire.
+        let mut legacy = serde_json::to_value(&*journal).unwrap();
+        legacy["records"]["operation-legacy"] = json!({"owner": null, "request": {}, "result": completed, "reservation": null, "receipt": null, "baseline": {"windows": []}});
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let loaded = Journal::read(&path, "test-session").unwrap();
+        let record = &loaded.records["operation-legacy"];
+        assert!(record.baseline.is_none() && record.settled_at_ms.is_some());
+        assert_eq!(loaded.records["operation-running"].result.status, "unknown");
     }
     #[test]
     fn routing_precedence_and_desktop_action_exception() {

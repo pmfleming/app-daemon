@@ -1,5 +1,9 @@
-//! One process owns the store. Never repair, reset or import an unknown file.
-use anyhow::{Context, Result, ensure};
+//! One process owns the store. Never repair, reset or import an unknown file:
+//! a store whose contents are rejected is moved aside while still owned.
+use crate::store_recovery::{
+    ContentsContext, OpenFailure, SIDECARS, StoreBusy, quarantine, sidecar,
+};
+use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     fs::{self, File, OpenOptions},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -70,12 +74,6 @@ pub(super) enum Fault {
     Rollback,
 }
 
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    name.into()
-}
-
 fn private_file(path: &Path, create: bool, exclusive: bool) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -97,7 +95,7 @@ fn private_file(path: &Path, create: bool, exclusive: bool) -> Result<File> {
 
 impl Database {
     pub(super) async fn open(path: &Path) -> Result<Self> {
-        Self::open_inner(path).await.with_context(|| format!("open application history {}; incompatible/corrupt stores are not reset or migrated", path.display()))
+        Self::open_inner(path).await.with_context(|| format!("open application history {}; incompatible/corrupt stores are not reset, repaired or migrated in place", path.display()))
     }
 
     async fn open_inner(path: &Path) -> Result<Self> {
@@ -118,8 +116,27 @@ impl Database {
         let ownership = private_file(&sidecar(path, ".lock"), true, false)?;
         ownership
             .try_lock()
-            .context("history database already owned by another process")?;
+            .map_err(|error| anyhow::Error::new(error).context(StoreBusy))?;
         let ownership = Ownership(ownership);
+        match Self::open_owned(path).await {
+            Ok(mut store) => {
+                store._ownership = Some(ownership);
+                Ok(store)
+            }
+            Err(OpenFailure::Contents(error)) => {
+                // Every handle opened above is closed, and this process still
+                // holds the ownership lock: nobody can be using these files.
+                let quarantined = quarantine(path).with_context(|| {
+                    format!("unreadable history could not be moved aside: {error:#}")
+                })?;
+                drop(ownership);
+                Err(error.context(quarantined))
+            }
+            Err(OpenFailure::Other(error)) => Err(error),
+        }
+    }
+
+    async fn open_owned(path: &Path) -> Result<Self, OpenFailure> {
         let (file, fresh) = match private_file(path, false, true) {
             Ok(file) => (file, true),
             Err(error)
@@ -129,16 +146,20 @@ impl Database {
             {
                 (private_file(path, false, false)?, false)
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
-        ensure!(
-            fresh || file.metadata()?.len() > 0 || sidecar(path, "-wal").try_exists()?,
-            "preexisting empty history database; choose a fresh path"
-        );
-        for suffix in ["-wal", "-shm"] {
+        if !(fresh || file.metadata()?.len() > 0 || sidecar(path, "-wal").try_exists()?) {
+            return Err(anyhow!(
+                "preexisting empty history database; choose a fresh path"
+            ))
+            .contents();
+        }
+        for suffix in SIDECARS {
             match fs::symlink_metadata(sidecar(path, suffix)) {
                 Ok(_) => {
-                    ensure!(!fresh, "orphaned history database sidecar");
+                    if fresh {
+                        return Err(anyhow!("orphaned history database sidecar")).contents();
+                    }
                     drop(private_file(&sidecar(path, suffix), false, false)?);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -150,18 +171,18 @@ impl Database {
                 .with_io(turso::IoBackend::Syscall)
                 .experimental_multiprocess_wal(true)
                 .build()
-                .await?;
+                .await
+                .contents()?;
         let held = file.metadata()?;
         let opened = fs::symlink_metadata(path)?;
-        ensure!(
-            opened.is_file() && opened.ino() == held.ino() && opened.dev() == held.dev(),
-            "history database changed while opening"
-        );
+        if !(opened.is_file() && opened.ino() == held.ino() && opened.dev() == held.dev()) {
+            return Err(anyhow!("history database changed while opening").into());
+        }
         let mut store = Self {
-            connection: database.connect()?,
+            connection: database.connect().contents()?,
             _database: database,
             _file: Some(file),
-            _ownership: Some(ownership),
+            _ownership: None,
             path: Some(path.to_owned()),
             last_prune: None,
             blocked: false,
@@ -170,7 +191,7 @@ impl Database {
             #[cfg(test)]
             _temporary: None,
         };
-        store.initialize(fresh).await?;
+        store.initialize(fresh).await.contents()?;
         store.harden_sidecars()?;
         tracing::info!(path = %path.display(), engine = "turso", schema_version = VERSION, created = fresh, "application history opened");
         Ok(store)

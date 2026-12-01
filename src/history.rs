@@ -102,6 +102,99 @@ pub struct HistoryStore {
     pending: PendingBuckets,
 }
 
+/// The service's resource history. When its store cannot be opened the
+/// launcher still starts: sampling continues without recording, and every
+/// history reader receives the reason instead of an empty history.
+pub enum History {
+    Enabled(HistoryStore),
+    Disabled(String),
+}
+
+impl From<HistoryStore> for History {
+    fn from(store: HistoryStore) -> Self {
+        Self::Enabled(store)
+    }
+}
+
+impl History {
+    /// Open the default store, or disable history for this run.
+    pub fn open_default() -> Self {
+        Self::open_with(HistoryStore::open_default)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_at(path: &Path) -> Self {
+        Self::open_with(|| HistoryStore::open(path))
+    }
+
+    fn open_with(open: impl Fn() -> anyhow::Result<HistoryStore>) -> Self {
+        match crate::store_recovery::retry_busy(open) {
+            Ok(store) => Self::Enabled(store),
+            Err(error) => {
+                tracing::error!(error = %format!("{error:#}"), "resource history disabled");
+                Self::Disabled(format!("resource history unavailable: {error:#}"))
+            }
+        }
+    }
+
+    pub fn record_batch<'a>(
+        &mut self,
+        timestamp_ms: u64,
+        duration_seconds: f64,
+        samples: impl IntoIterator<Item = (&'a str, &'a ResourceUsage)>,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Enabled(store) => store.record_batch(timestamp_ms, duration_seconds, samples),
+            Self::Disabled(_) => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn record(
+        &mut self,
+        id: &str,
+        timestamp_ms: u64,
+        duration_seconds: f64,
+        usage: &ResourceUsage,
+    ) -> anyhow::Result<()> {
+        self.record_batch(timestamp_ms, duration_seconds, [(id, usage)])
+    }
+
+    pub fn flush(&mut self, final_save: bool) -> anyhow::Result<()> {
+        match self {
+            Self::Enabled(store) => store.flush(final_save),
+            Self::Disabled(_) => Ok(()),
+        }
+    }
+
+    pub fn query_window(
+        &mut self,
+        target_id: &str,
+        since_ms: Option<u64>,
+        until_ms: Option<u64>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<HistoryPage> {
+        self.enabled()?
+            .query_window(target_id, since_ms, until_ms, cursor, limit)
+    }
+
+    pub fn energy_totals(
+        &mut self,
+        since_ms: u64,
+        until_ms: u64,
+    ) -> anyhow::Result<Vec<EnergyTotal>> {
+        self.enabled()?.energy_totals(since_ms, until_ms)
+    }
+
+    fn enabled(&mut self) -> anyhow::Result<&mut HistoryStore> {
+        match self {
+            Self::Enabled(store) => Ok(store),
+            Self::Disabled(reason) => Err(anyhow::anyhow!("{reason}")),
+        }
+    }
+}
+
 impl HistoryStore {
     pub fn open_default() -> anyhow::Result<Self> {
         let path = resolve_xdg_path(
