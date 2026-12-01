@@ -35,6 +35,7 @@ fn row_count(store: &HistoryStore, table: &str) -> anyhow::Result<i64> {
     block_on(
         store
             .database
+            .store
             .integer(&format!("SELECT COUNT(*) FROM {table}")),
     )
 }
@@ -50,17 +51,17 @@ fn append_is_incremental_idle_flush_does_not_write_and_restart_does_not_load_poi
         "app".into(),
         (0..1000).map(|i| point(end - (1000 - i) * BUCKET_MILLISECONDS)),
     )?;
-    let before = block_on(store.database.integer("SELECT total_changes()"))?;
+    let before = block_on(store.database.store.integer("SELECT total_changes()"))?;
     store.insert_points("app".into(), [point(end)])?;
     assert_eq!(
-        block_on(store.database.integer("SELECT total_changes()"))? - before,
+        block_on(store.database.store.integer("SELECT total_changes()"))? - before,
         1
     );
-    let before = block_on(store.database.integer("SELECT total_changes()"))?;
+    let before = block_on(store.database.store.integer("SELECT total_changes()"))?;
     store.flush(false)?;
     store.flush(false)?;
     assert_eq!(
-        block_on(store.database.integer("SELECT total_changes()"))?,
+        block_on(store.database.store.integer("SELECT total_changes()"))?,
         before
     );
     let page = store.query_window("app", None, Some(end), None, 1)?;
@@ -74,6 +75,7 @@ fn append_is_incremental_idle_flush_does_not_write_and_restart_does_not_load_poi
         block_on(
             reopened
                 .database
+                .store
                 .integer("SELECT COUNT(*) FROM resource_points")
         )?,
         1001
@@ -91,7 +93,7 @@ fn transaction_rollback_preserves_pending_and_retry_does_not_double_count() -> a
     let mut store = HistoryStore::open(&path)?;
     let t = (now_milliseconds() / ENERGY_BUCKET_MILLISECONDS + 2) * ENERGY_BUCKET_MILLISECONDS;
     store.record("app", t + 1000, 1.0, &usage())?;
-    store.database.fault = Some(Fault::Write);
+    store.database.store.fault = Some(Fault::Write);
     assert!(store.flush(true).is_err());
     assert_eq!(store.pending.resources.len(), 1);
     assert_eq!(store.pending.energy.len(), 1);
@@ -121,7 +123,7 @@ fn uncertain_commit_and_failed_rollback_fence_further_reads_and_writes() -> anyh
         let mut store = HistoryStore::open(&path)?;
         let t = (now_milliseconds() / 60_000 + 2) * 60_000;
         store.record("app", t + 1000, 1.0, &usage())?;
-        store.database.fault = Some(fault);
+        store.database.store.fault = Some(fault);
         assert!(store.flush(true).is_err());
         assert!(
             store
@@ -243,7 +245,7 @@ fn sql_summaries_match_reference_without_decoding_unpaged_payloads() -> anyhow::
             let mut store = HistoryStore::load(None);
             store.insert_points("energy".into(), points.iter().copied().cloned())?;
             block_on(summary::sql_summary(
-                &store.database.connection,
+                &store.database.store.connection,
                 "energy",
                 start,
                 start,
@@ -292,7 +294,7 @@ fn sql_summaries_match_reference_without_decoding_unpaged_payloads() -> anyhow::
     }
     // The summary uses typed columns, not 100 JSON decodes. A bad payload outside
     // this page does not erase history; fetching that row reports the corruption.
-    block_on(store.database.connection.execute(
+    block_on(store.database.store.connection.execute(
         "UPDATE resource_points SET payload='bad json' WHERE target_id='app' AND timestamp_ms=?",
         [super::storage::timestamp(points[99].timestamp_ms)?],
     ))?;
@@ -324,7 +326,7 @@ fn range_queries_use_indexes() -> anyhow::Result<()> {
         ),
     ] {
         let details = block_on(async {
-            let mut rows = store.database.connection.query(sql, ()).await?;
+            let mut rows = store.database.store.connection.query(sql, ()).await?;
             let mut details = String::new();
             while let Some(row) = rows.next().await? {
                 details.push_str(&row.get::<String>(3)?);
@@ -400,6 +402,7 @@ fn unsafe_incompatible_and_corrupt_stores_fail_closed_and_legacy_json_is_untouch
     block_on(
         store
             .database
+            .store
             .connection
             .execute("PRAGMA user_version=99", ()),
     )?;
@@ -460,7 +463,7 @@ fn profile_turso_history() -> anyhow::Result<()> {
     }
     let seed = started.elapsed();
     let started = std::time::Instant::now();
-    let before = block_on(store.database.integer("SELECT total_changes()"))?;
+    let before = block_on(store.database.store.integer("SELECT total_changes()"))?;
     block_on(
         store.database.apply(
             super::FinishedBuckets {
@@ -480,7 +483,7 @@ fn profile_turso_history() -> anyhow::Result<()> {
         "rows=35000 seed_ms={:.3} append_10_ms={:.3} changed_rows={} query_ms={:.3} page_rows={}",
         seed.as_secs_f64() * 1000.0,
         append.as_secs_f64() * 1000.0,
-        block_on(store.database.integer("SELECT total_changes()"))? - before,
+        block_on(store.database.store.integer("SELECT total_changes()"))? - before,
         started.elapsed().as_secs_f64() * 1000.0,
         page.points.len()
     );

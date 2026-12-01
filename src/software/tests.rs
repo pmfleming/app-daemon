@@ -327,7 +327,7 @@ fn turso_roundtrip_retry_removals_and_pristine_identity() -> Result<()> {
     let (changed, _) =
         restored.prepare_patch("editor.desktop".into(), Some(Some("text".into())), None)?;
     let updated = compose(&catalog, &changed, &observations);
-    reopened.test_sql("DROP TABLE preferences");
+    reopened.test_sql("DROP TABLE preferences")?;
     assert!(
         reopened
             .replace(&updated, Some(&changed), &observations)
@@ -339,7 +339,7 @@ fn turso_roundtrip_retry_removals_and_pristine_identity() -> Result<()> {
         "failed preference writes roll back earlier catalog writes"
     );
     reopened
-        .test_sql("CREATE TABLE preferences (id TEXT PRIMARY KEY, payload TEXT NOT NULL) STRICT");
+        .test_sql("CREATE TABLE preferences (id TEXT PRIMARY KEY, payload TEXT NOT NULL) STRICT")?;
     reopened.replace(&updated, Some(&changed), &observations)?;
     assert_eq!(reopened.snapshot()?, Some(updated));
     assert_eq!(

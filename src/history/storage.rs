@@ -20,7 +20,7 @@ impl super::database::Database {
         now: u64,
         force_prune: bool,
     ) -> Result<()> {
-        self.healthy()?;
+        self.store.healthy()?;
         let prune = force_prune
             || self
                 .last_prune
@@ -28,12 +28,12 @@ impl super::database::Database {
         if finished.resources.is_empty() && finished.energy.is_empty() && !prune {
             return Ok(());
         }
-        self.begin().await?;
+        self.store.begin().await?;
         let result = async {
             for (id, point) in finished.resources { self.insert_resource(&id, point).await?; }
             for (id, point) in finished.energy {
                 ensure!(point.energy_mwh.is_finite() && point.energy_mwh >= 0.0, "invalid energy history value");
-                self.connection.execute(
+                self.store.connection.execute(
                     "INSERT INTO energy_points(target_id,timestamp_ms,energy_mwh,energy_source,energy_confidence) VALUES (?1,?2,?3,?4,?5) \
                      ON CONFLICT(target_id,timestamp_ms) DO UPDATE SET energy_mwh=energy_points.energy_mwh+excluded.energy_mwh, \
                      energy_source=CASE WHEN energy_points.energy_source IN ('','unavailable') THEN excluded.energy_source WHEN excluded.energy_source IN ('','unavailable') OR energy_points.energy_source=excluded.energy_source THEN energy_points.energy_source ELSE 'mixed' END, \
@@ -42,18 +42,18 @@ impl super::database::Database {
                 ).await?;
             }
             if prune {
-                self.connection.execute("DELETE FROM resource_points WHERE timestamp_ms < ?", [timestamp(now.saturating_sub(RETENTION_MILLISECONDS))?]).await?;
-                self.connection.execute("DELETE FROM energy_points WHERE timestamp_ms < ?", [timestamp(now.saturating_sub(ENERGY_RETENTION_MILLISECONDS))?]).await?;
-                self.connection.execute("DELETE FROM cursor_epochs WHERE NOT EXISTS (SELECT 1 FROM resource_points WHERE resource_points.target_id=cursor_epochs.target_id)", ()).await?;
+                self.store.connection.execute("DELETE FROM resource_points WHERE timestamp_ms < ?", [timestamp(now.saturating_sub(RETENTION_MILLISECONDS))?]).await?;
+                self.store.connection.execute("DELETE FROM energy_points WHERE timestamp_ms < ?", [timestamp(now.saturating_sub(ENERGY_RETENTION_MILLISECONDS))?]).await?;
+                self.store.connection.execute("DELETE FROM cursor_epochs WHERE NOT EXISTS (SELECT 1 FROM resource_points WHERE resource_points.target_id=cursor_epochs.target_id)", ()).await?;
             }
             #[cfg(test)]
-            if matches!(self.fault, Some(super::database::Fault::Write | super::database::Fault::Rollback)) {
-                if self.fault == Some(super::database::Fault::Write) { self.fault = None; }
+            if matches!(self.store.fault, Some(super::database::Fault::Write | super::database::Fault::Rollback)) {
+                if self.store.fault == Some(super::database::Fault::Write) { self.store.fault = None; }
                 anyhow::bail!("injected write failure");
             }
             Ok(())
         }.await;
-        self.finish(result).await?;
+        self.store.finish(result).await?;
         if prune {
             self.last_prune = Some(now);
         }
@@ -61,7 +61,7 @@ impl super::database::Database {
     }
 
     async fn point(&self, id: &str, timestamp_ms: u64) -> Result<Option<ResourceHistoryPoint>> {
-        self.connection
+        self.store.connection
             .query(
                 "SELECT payload,timestamp_ms,start_ms FROM resource_points WHERE target_id=? AND timestamp_ms=?",
                 params![id, timestamp(timestamp_ms)?],
@@ -74,7 +74,7 @@ impl super::database::Database {
     }
 
     async fn insert_resource(&self, id: &str, mut point: ResourceHistoryPoint) -> Result<()> {
-        let latest = self.connection.query("SELECT timestamp_ms FROM resource_points WHERE target_id=? ORDER BY timestamp_ms DESC LIMIT 1", [id])
+        let latest = self.store.connection.query("SELECT timestamp_ms FROM resource_points WHERE target_id=? ORDER BY timestamp_ms DESC LIMIT 1", [id])
             .await?.next().await?.map(|row| row.get::<i64>(0)).transpose()?;
         let mut rewrite = latest.is_some_and(|latest| point.timestamp_ms <= latest as u64);
         if let Some(previous) = self
@@ -82,7 +82,8 @@ impl super::database::Database {
             .await?
             && aggregate::adjacent_in_bucket(&previous, &point)
         {
-            self.connection
+            self.store
+                .connection
                 .execute(
                     "DELETE FROM resource_points WHERE target_id=? AND timestamp_ms=?",
                     params![id, timestamp(previous.timestamp_ms)?],
@@ -122,17 +123,21 @@ impl super::database::Database {
             Value::Text(serde_json::to_string(&point)?),
         ];
         values.extend(summary::sql_values(&point));
-        self.connection.execute(UPSERT.as_str(), values).await?;
+        self.store
+            .connection
+            .execute(UPSERT.as_str(), values)
+            .await?;
         if rewrite {
-            self.connection.execute("INSERT INTO cursor_epochs(target_id,epoch) VALUES (?,?) ON CONFLICT(target_id) DO UPDATE SET epoch=excluded.epoch", params![id, new_cursor_epoch()]).await?;
+            self.store.connection.execute("INSERT INTO cursor_epochs(target_id,epoch) VALUES (?,?) ON CONFLICT(target_id) DO UPDATE SET epoch=excluded.epoch", params![id, new_cursor_epoch()]).await?;
         } else {
-            self.connection.execute("INSERT INTO cursor_epochs(target_id,epoch) VALUES (?,?) ON CONFLICT(target_id) DO NOTHING", params![id, new_cursor_epoch()]).await?;
+            self.store.connection.execute("INSERT INTO cursor_epochs(target_id,epoch) VALUES (?,?) ON CONFLICT(target_id) DO NOTHING", params![id, new_cursor_epoch()]).await?;
         }
         Ok(())
     }
 
     pub(super) async fn epoch(&self, id: &str) -> Result<String> {
         Ok(self
+            .store
             .connection
             .query("SELECT epoch FROM cursor_epochs WHERE target_id=?", [id])
             .await?
@@ -152,7 +157,7 @@ impl super::database::Database {
         limit: usize,
         now: u64,
     ) -> Result<HistoryPage> {
-        self.healthy()?;
+        self.store.healthy()?;
         let cutoff = now.saturating_sub(RETENTION_MILLISECONDS);
         let epoch = self.epoch(id).await?;
         let after = cursor
@@ -161,6 +166,7 @@ impl super::database::Database {
         if let Some(after) = after {
             let exists = after >= cutoff
                 && self
+                    .store
                     .connection
                     .query(
                         "SELECT 1 FROM resource_points WHERE target_id=? AND timestamp_ms=?",
@@ -181,11 +187,12 @@ impl super::database::Database {
         // key seeks by target and endpoint; no other application's rows decode.
         let upper = until.unwrap_or(i64::MAX as u64);
         let bounds = "target_id=?1 AND timestamp_ms>=?2 AND (timestamp_ms<=?3 OR start_ms<?3)";
-        let first = self.connection.query(format!("SELECT start_ms FROM resource_points WHERE {bounds} ORDER BY timestamp_ms LIMIT 1"), params![id, timestamp(lower)?, timestamp(upper)?]).await?.next().await?.map(|row| row.get::<i64>(0)).transpose()?;
-        let last = self.connection.query(format!("SELECT timestamp_ms FROM resource_points WHERE {bounds} ORDER BY timestamp_ms DESC LIMIT 1"), params![id, timestamp(lower)?, timestamp(upper)?]).await?.next().await?.map(|row| row.get::<i64>(0)).transpose()?;
+        let first = self.store.connection.query(format!("SELECT start_ms FROM resource_points WHERE {bounds} ORDER BY timestamp_ms LIMIT 1"), params![id, timestamp(lower)?, timestamp(upper)?]).await?.next().await?.map(|row| row.get::<i64>(0)).transpose()?;
+        let last = self.store.connection.query(format!("SELECT timestamp_ms FROM resource_points WHERE {bounds} ORDER BY timestamp_ms DESC LIMIT 1"), params![id, timestamp(lower)?, timestamp(upper)?]).await?.next().await?.map(|row| row.get::<i64>(0)).transpose()?;
         let end = until.unwrap_or_else(|| now.max(last.unwrap_or(0) as u64));
         let start = since.unwrap_or_else(|| first.map_or(end, |value| value as u64));
-        let summary = summary::sql_summary(&self.connection, id, lower, start, end, &epoch).await?;
+        let summary =
+            summary::sql_summary(&self.store.connection, id, lower, start, end, &epoch).await?;
         // Use a range constraint rather than an OR around the cursor so the
         // composite index can seek directly, including deep pagination.
         if after.is_some_and(|after| after >= upper) {
@@ -197,7 +204,7 @@ impl super::database::Database {
             });
         }
         let page_lower = lower.max(after.map_or(0, |after| after.saturating_add(1)));
-        let mut rows = self.connection.query("SELECT payload,timestamp_ms,start_ms FROM resource_points WHERE target_id=? AND timestamp_ms>=? AND timestamp_ms<=? ORDER BY timestamp_ms LIMIT ?", params![id, timestamp(page_lower)?, timestamp(upper)?, (limit + 1) as i64]).await?;
+        let mut rows = self.store.connection.query("SELECT payload,timestamp_ms,start_ms FROM resource_points WHERE target_id=? AND timestamp_ms>=? AND timestamp_ms<=? ORDER BY timestamp_ms LIMIT ?", params![id, timestamp(page_lower)?, timestamp(upper)?, (limit + 1) as i64]).await?;
         let mut points = Vec::with_capacity(limit.min(256));
         let mut has_more = false;
         while let Some(row) = rows.next().await? {
@@ -226,13 +233,13 @@ impl super::database::Database {
         until: u64,
         now: u64,
     ) -> Result<HashMap<String, PendingEnergy>> {
-        self.healthy()?;
+        self.store.healthy()?;
         let label = |column: &str| {
             format!(
                 "CASE COUNT(DISTINCT CASE WHEN {column} NOT IN ('','unavailable') THEN {column} END) WHEN 0 THEN '' WHEN 1 THEN MIN(CASE WHEN {column} NOT IN ('','unavailable') THEN {column} END) ELSE 'mixed' END"
             )
         };
-        let mut rows = self.connection.query(format!("SELECT target_id,SUM(energy_mwh),{},{} FROM energy_points WHERE timestamp_ms>=? AND timestamp_ms<=? GROUP BY target_id", label("energy_source"), label("energy_confidence")), params![timestamp(since.max(now.saturating_sub(ENERGY_RETENTION_MILLISECONDS)))?, timestamp(until)?]).await?;
+        let mut rows = self.store.connection.query(format!("SELECT target_id,SUM(energy_mwh),{},{} FROM energy_points WHERE timestamp_ms>=? AND timestamp_ms<=? GROUP BY target_id", label("energy_source"), label("energy_confidence")), params![timestamp(since.max(now.saturating_sub(ENERGY_RETENTION_MILLISECONDS)))?, timestamp(until)?]).await?;
         let mut totals = HashMap::new();
         while let Some(row) = rows.next().await? {
             totals.insert(

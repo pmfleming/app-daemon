@@ -99,7 +99,7 @@ async fn unreadable_catalog_rows_degrade_to_an_in_memory_catalog() -> anyhow::Re
     )?;
     let path = directory.path().join("state/catalog.db");
     let store = Store::open(&path)?;
-    store.test_sql("INSERT INTO preferences(id,payload) VALUES ('editor.desktop','not json')");
+    store.test_sql("INSERT INTO preferences(id,payload) VALUES ('editor.desktop','not json')")?;
     drop(store);
     let (cache, settings) = open_software_catalog(Ok(path.clone()), "/nonexistent".into());
     assert!(!path.exists());

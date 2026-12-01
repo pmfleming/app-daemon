@@ -14,6 +14,15 @@ pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
+/// Whether anything, including a dangling symlink, exists at `path`.
+pub(crate) fn present(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Another live process holds the store's ownership lock. Its files are in
 /// use and must never be quarantined; the caller may retry or degrade.
 #[derive(Debug)]
@@ -60,10 +69,8 @@ pub(crate) fn quarantine(path: &Path) -> anyhow::Result<Quarantined> {
     for source in
         std::iter::once(path.to_owned()).chain(SIDECARS.map(|suffix| sidecar(path, suffix)))
     {
-        match std::fs::symlink_metadata(&source) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
+        if !present(&source)? {
+            continue;
         }
         let target = sidecar(&source, &format!(".unreadable-{stamp}"));
         rustix::fs::renameat_with(
@@ -98,31 +105,6 @@ pub(crate) fn retry_busy<T>(open: impl Fn() -> anyhow::Result<T>) -> anyhow::Res
             }
             result => return result,
         }
-    }
-}
-
-/// Content errors are quarantined only while the ownership lock is held.
-/// Everything else (lock contention, unsafe ownership or links, a file
-/// replaced while opening) leaves the files exactly where they are.
-pub(crate) enum OpenFailure {
-    Contents(anyhow::Error),
-    Other(anyhow::Error),
-}
-
-impl<E: Into<anyhow::Error>> From<E> for OpenFailure {
-    fn from(error: E) -> Self {
-        Self::Other(error.into())
-    }
-}
-
-pub(crate) trait ContentsContext<T> {
-    /// Mark this failure as a property of the store's contents.
-    fn contents(self) -> Result<T, OpenFailure>;
-}
-
-impl<T, E: Into<anyhow::Error>> ContentsContext<T> for Result<T, E> {
-    fn contents(self) -> Result<T, OpenFailure> {
-        self.map_err(|error| OpenFailure::Contents(error.into()))
     }
 }
 

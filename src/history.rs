@@ -234,7 +234,7 @@ impl HistoryStore {
         duration_seconds: f64,
         samples: impl IntoIterator<Item = (&'a str, &'a ResourceUsage)>,
     ) -> anyhow::Result<()> {
-        self.database.healthy()?;
+        self.database.store.healthy()?;
         if !duration_seconds.is_finite() || duration_seconds <= 0.0 {
             return Ok(());
         }
@@ -272,7 +272,7 @@ impl HistoryStore {
     }
 
     fn flush_expired(&mut self, timestamp_ms: u64) -> anyhow::Result<()> {
-        self.database.healthy()?;
+        self.database.store.healthy()?;
         let mut pending = self.pending.clone();
         let mut finished = FinishedBuckets::default();
         pending.flush_expired(timestamp_ms, &mut finished);
@@ -288,7 +288,7 @@ impl HistoryStore {
             now_milliseconds()
         })?;
         if final_save {
-            block_on(self.database.checkpoint())?;
+            block_on(self.database.store.checkpoint())?;
         }
         Ok(())
     }
