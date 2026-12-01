@@ -160,3 +160,12 @@ fn application_boundaries_override_retained_descendants_and_contain_conflicts() 
     );
     assert_eq!(tracker.snapshot().target((12, 102)), None);
 }
+
+#[test]
+fn repeated_service_recovery_claims_need_no_reconciliation() {
+    let mut tracker = Ownership::default();
+    let claim = || vec![("pocket.desktop".to_owned(), (42, 7))];
+    assert!(tracker.claim(claim()));
+    assert!(!tracker.claim(claim()));
+    assert!(tracker.claim(vec![("audible.desktop".to_owned(), (42, 7))]));
+}

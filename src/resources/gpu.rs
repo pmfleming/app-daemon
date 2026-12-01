@@ -104,12 +104,23 @@ fn deduplicate_clients(
 }
 
 fn read_gpu_clients(pid: u32) -> HashMap<String, GpuClientStat> {
-    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
         return HashMap::new();
     };
+    // DRM client statistics exist only for DRM/accel device descriptors. A
+    // readlink per descriptor is far cheaper than rendering every fdinfo file
+    // (epoll and socket fdinfo can be large), so read fdinfo only for devices.
     entries
         .filter_map(Result::ok)
-        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .filter(|entry| {
+            fs::read_link(entry.path())
+                .is_ok_and(|link| link.starts_with("/dev/dri/") || link.starts_with("/dev/accel/"))
+        })
+        .filter_map(|entry| {
+            let mut path = std::path::PathBuf::from(format!("/proc/{pid}/fdinfo"));
+            path.push(entry.file_name());
+            fs::read_to_string(path).ok()
+        })
         .filter_map(|value| parse_gpu_fdinfo(&value))
         .fold(
             HashMap::<String, GpuClientStat>::new(),

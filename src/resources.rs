@@ -589,7 +589,7 @@ impl Default for ResourceSampler {
     fn default() -> Self {
         Self {
             known_roots: discovery::KnownRoots::default(),
-            provider: Arc::new(LinuxResourceProvider),
+            provider: Arc::new(LinuxResourceProvider::default()),
             previous_processes: HashMap::new(),
             gpu: gpu::Sampler::default(),
             previous_system_ticks: None,

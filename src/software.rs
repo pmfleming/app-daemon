@@ -243,6 +243,58 @@ pub(crate) struct Cache {
     pub observations: Observations,
     pub attempted: Option<Instant>,
     pub worker: std::path::PathBuf,
+    /// The last snapshot read from or written to the exclusively owned store.
+    current: Option<Snapshot>,
+}
+
+impl Cache {
+    pub(crate) fn new(
+        store: store::Store,
+        observations: Observations,
+        worker: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            store,
+            observations,
+            attempted: None,
+            worker,
+            current: None,
+        }
+    }
+
+    /// The durable snapshot for the current composition. An unchanged
+    /// composition keeps its recorded observation time and needs no store I/O.
+    pub(crate) fn current(
+        &mut self,
+        catalog: &Catalog,
+        settings: &SettingsStore,
+    ) -> Result<Snapshot> {
+        let next = compose(catalog, settings, &self.observations);
+        if self.current.is_none() {
+            self.current = self.store.snapshot()?;
+        }
+        match &self.current {
+            Some(current) if current.revision == next.revision => Ok(current.clone()),
+            _ => {
+                self.store.replace(&next, None, &self.observations)?;
+                self.current = Some(next.clone());
+                Ok(next)
+            }
+        }
+    }
+
+    /// Persist a settings change together with its composed snapshot.
+    pub(crate) fn replace(
+        &mut self,
+        catalog: &Catalog,
+        settings: &SettingsStore,
+    ) -> Result<Snapshot> {
+        let snapshot = compose(catalog, settings, &self.observations);
+        self.store
+            .replace(&snapshot, Some(settings), &self.observations)?;
+        self.current = Some(snapshot.clone());
+        Ok(snapshot)
+    }
 }
 
 impl Package {

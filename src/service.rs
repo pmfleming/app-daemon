@@ -33,6 +33,7 @@ mod energy_labels;
 mod identity;
 mod operations;
 pub(crate) mod query;
+mod service_units;
 mod software;
 mod watcher;
 mod workspaces;
@@ -77,6 +78,8 @@ pub struct ApplicationService {
     settings: Arc<RwLock<Arc<SettingsStore>>>,
     settings_updates: Arc<Mutex<()>>,
     software: Arc<Mutex<Option<crate::software::Cache>>>,
+    // Serializes update-worker runs without blocking readers of the cache.
+    software_refresh: Mutex<()>,
     software_revision: Arc<AtomicU64>,
     state_changes: broadcast::Sender<StateRevision>,
     operation_changes: broadcast::Sender<OperationResult>,
@@ -111,12 +114,7 @@ impl ApplicationService {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| "/run/current-system/sw/bin/update-worker".into());
             Ok::<_, anyhow::Error>((
-                crate::software::Cache {
-                    store,
-                    observations,
-                    attempted: None,
-                    worker,
-                },
+                crate::software::Cache::new(store, observations, worker),
                 settings,
                 Catalog::load(),
             ))
@@ -176,6 +174,7 @@ impl ApplicationService {
             settings: Arc::new(RwLock::new(Arc::new(settings))),
             settings_updates: Arc::new(Mutex::new(())),
             software: Arc::new(Mutex::new(software)),
+            software_refresh: Mutex::new(()),
             software_revision: Arc::new(AtomicU64::new(0)),
             state_changes,
             operation_changes,
@@ -205,6 +204,10 @@ impl ApplicationService {
                 tokio::spawn(track_resources(Arc::downgrade(&service))),
                 tokio::spawn(until_shutdown(
                     software::track(Arc::downgrade(&service)),
+                    service.stop.subscribe(),
+                )),
+                tokio::spawn(until_shutdown(
+                    service_units::track(Arc::downgrade(&service)),
                     service.stop.subscribe(),
                 )),
             ];
@@ -346,31 +349,40 @@ impl ApplicationService {
             .snapshot()
     }
 
-    async fn refresh_ownership(&self, recover: bool) {
+    async fn refresh_ownership(&self) {
         let refresh = Arc::clone(&self.ownership_refresh).lock_owned().await;
-        self.update_ownership(recover, refresh).await;
+        self.update_ownership(refresh).await;
     }
 
-    async fn update_ownership(&self, recover: bool, refresh: tokio::sync::OwnedMutexGuard<()>) {
+    /// Anchor services recovered from the user manager. Already known claims
+    /// need no procfs scan; new ones are reconciled immediately.
+    async fn claim_services(&self, claims: Vec<(String, crate::process::Identity)>) {
+        if claims.is_empty() {
+            return;
+        }
+        let refresh = Arc::clone(&self.ownership_refresh).lock_owned().await;
+        let added = self
+            .ownership
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .claim(claims);
+        if added {
+            self.update_ownership(refresh).await;
+        }
+    }
+
+    async fn update_ownership(&self, refresh: tokio::sync::OwnedMutexGuard<()>) {
         let catalog = Arc::clone(&*self.catalog.read().await);
-        let recovered = if recover {
-            crate::ownership::recover(&catalog).await
-        } else {
-            Vec::new()
-        };
         let ownership = Arc::clone(&self.ownership);
         let changed = tokio::task::spawn_blocking(move || {
             // Retain serialization even if the async caller is cancelled while
             // procfs is being read: an older scan must not erase a newer claim.
             let _refresh = refresh;
             let processes = crate::ownership::processes();
-            let mut ownership = ownership
+            ownership
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (target, identity) in recovered {
-                ownership.remember(&target, [identity]);
-            }
-            ownership.reconcile(&catalog, &processes)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reconcile(&catalog, &processes)
         })
         .await
         .unwrap_or(false);
@@ -383,7 +395,7 @@ impl ApplicationService {
         self.mark_resource_demand();
         // Keep identity/category fields and their persisted software record on
         // the same immutable view even if settings change during this query.
-        let (software, catalog, settings) = self.software_view(false).await?;
+        let (software, catalog, settings) = self.software_view().await?;
         let slot = Arc::clone(&self.query_slots).acquire_owned().await?;
         let windows = Arc::clone(&*self.windows.read().await);
         let ownership = self.ownership_snapshot();
@@ -628,7 +640,14 @@ impl ApplicationService {
 }
 
 const ACTIVE_RESOURCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
-const BACKGROUND_RESOURCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
+// Without a recent query, history/energy request or launch nobody watches the
+// live values. Cumulative CPU/IO/energy counters stay exact over a longer
+// interval: one sample is split across the 15 s history buckets it covers, and
+// matches the 60 s energy bucket, so the 30 m/2 h/24 h history views keep
+// continuous coverage. Point values (memory, open files) are taken once per
+// minute. Each sample costs page-table walks (smaps_rollup) and per-descriptor
+// procfs reads in every application process, so the idle rate dominates cost.
+const BACKGROUND_RESOURCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
 const RESOURCE_DEMAND_WINDOW: Duration = Duration::from_secs(15);
 const HISTORY_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -718,29 +737,44 @@ async fn until_shutdown(task: impl Future<Output = ()>, mut stop: watch::Receive
 }
 
 async fn sample_resources(service: &ApplicationService, sampler: &mut ResourceSampler) {
-    service.refresh_ownership(true).await;
-    let ownership = service.ownership_snapshot();
+    let refresh = Arc::clone(&service.ownership_refresh).lock_owned().await;
     let windows = Arc::clone(&*service.windows.read().await);
     let catalog = Arc::clone(&*service.catalog.read().await);
-    let mut roots: HashMap<String, Vec<u32>> = HashMap::new();
-    for window in &windows.clients {
-        roots
-            .entry(resolve_target(&catalog, window, &ownership).into_owned())
-            .or_default()
-            .push(window.pid);
-    }
+    let ownership = Arc::clone(&service.ownership);
     let started = Instant::now();
     let mut owned_sampler = std::mem::take(sampler);
     let sampled = tokio::task::spawn_blocking(move || {
-        let snapshot = owned_sampler.sample_for_applications(&roots, &catalog, &ownership);
-        (owned_sampler, snapshot)
+        // One procfs pass serves both ownership reconciliation and sampling.
+        // Hold the ownership gate only until this scan has been reconciled:
+        // an older scan must not erase a claim remembered after it was taken.
+        let scan = owned_sampler.scan();
+        let (changed, ownership) = {
+            let _refresh = refresh;
+            let mut ownership = ownership
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = ownership.reconcile(&catalog, &scan.ownership_processes());
+            (changed, ownership.snapshot())
+        };
+        let mut roots: HashMap<String, Vec<u32>> = HashMap::new();
+        for window in &windows.clients {
+            roots
+                .entry(resolve_target(&catalog, window, &ownership).into_owned())
+                .or_default()
+                .push(window.pid);
+        }
+        let snapshot = owned_sampler.sample_scanned(&roots, &catalog, &ownership, scan);
+        (owned_sampler, snapshot, changed)
     })
     .await;
-    let Ok((next_sampler, snapshot)) = sampled else {
+    let Ok((next_sampler, snapshot, ownership_changed)) = sampled else {
         tracing::warn!("application resource sampler task failed");
         return;
     };
     *sampler = next_sampler;
+    if ownership_changed {
+        service.publish_state().await;
+    }
     let sample_milliseconds = started.elapsed().as_millis();
     tracing::debug!(
         active_applications = snapshot.target_roots().len(),

@@ -211,6 +211,9 @@ impl super::ApplicationService {
         }
         let lock = self.launch_lock(action.target_id());
         let _launch = lock.lock().await;
+        // Reconcile ownership at the active rate while a launched process tree
+        // forks its helpers, so short-lived intermediates still pass ownership on.
+        self.mark_resource_demand();
         match action.execute(self, &result.id).await {
             Ok(outcome) => outcome.apply(&mut result),
             Err(error) => {
@@ -218,6 +221,7 @@ impl super::ApplicationService {
                 result.message = error.to_string();
             }
         }
+        self.mark_resource_demand();
         let _ = self.launch_journal.lock().await.update(&result).await;
         if let Some(result) = self.operations.lock().await.finish(result) {
             let _ = self.operation_changes.send(result);

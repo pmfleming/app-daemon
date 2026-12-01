@@ -33,7 +33,8 @@ pub(super) trait ResourceProvider:
     Debug + EnergyProvider + Send + Sync + std::panic::RefUnwindSafe
 {
     fn system_cpu(&self) -> (u64, usize);
-    fn processes(&self) -> HashMap<u32, ProcessStat>;
+    /// One pass over every process, with cgroups for processes owned by this user.
+    fn scan(&self) -> ProcessScan;
     fn process_memory(&self, pid: u32) -> MemoryUsage;
     fn process_io(&self, pid: u32) -> Option<ProcessIo>;
     fn process_files(&self, pid: u32) -> ProcessFiles;
@@ -41,7 +42,6 @@ pub(super) trait ResourceProvider:
     fn network_counters(&self, inodes: &HashSet<u64>) -> Option<HashMap<u64, NetworkCounters>>;
     fn gpu_processes(&self, pids: &HashSet<u32>) -> HashMap<u32, GpuProcessStat>;
     fn process_cgroup(&self, pid: u32) -> Option<String>;
-    fn owned_process_cgroups(&self, processes: &HashMap<u32, ProcessStat>) -> HashMap<u32, String>;
     fn cgroup_counters(&self, path: &str) -> Option<CgroupCounters>;
     fn cgroup_members(&self, path: &str) -> HashSet<u32>;
     fn application_disk_usage(&self, target_id: &str) -> Option<DiskBreakdown>;
@@ -154,4 +154,44 @@ pub(super) struct DiskBreakdown {
     pub total_bytes: u64,
     pub temporary_bytes: u64,
     pub permanent_bytes: u64,
+}
+
+/// A single procfs scan shared by resource sampling and launch ownership.
+#[derive(Debug, Default)]
+pub(crate) struct ProcessScan {
+    pub(super) processes: HashMap<u32, ProcessStat>,
+    pub(super) owned: HashMap<u32, OwnedProcess>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct OwnedProcess {
+    pub cgroup: Option<String>,
+    pub zombie: bool,
+}
+
+impl ProcessScan {
+    /// Live processes owned by this user, as launch ownership reconciles them.
+    pub(crate) fn ownership_processes(&self) -> HashMap<u32, crate::process::Process> {
+        self.owned
+            .iter()
+            .filter(|(_, owned)| !owned.zombie)
+            .filter_map(|(&pid, owned)| {
+                let stat = self.processes.get(&pid)?;
+                Some((
+                    pid,
+                    crate::process::Process {
+                        parent: stat.parent_pid,
+                        start: stat.start_ticks,
+                        cgroup: owned.cgroup.clone(),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub(super) fn owned_cgroups(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.owned
+            .iter()
+            .filter_map(|(&pid, owned)| Some((pid, owned.cgroup.as_deref()?)))
+    }
 }

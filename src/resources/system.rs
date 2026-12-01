@@ -3,9 +3,10 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
-use crate::process::{process_cgroup, process_stat_fields, read_processes};
+use crate::process::{process_cgroup, process_stat_fields, scan_processes};
 
 use super::{
     energy,
@@ -13,13 +14,19 @@ use super::{
     network::read_network_counters,
     provider::{
         BatterySample, CgroupCounters, DiskBreakdown, DiskFile, DiskFileId, EnergyProvider,
-        GpuProcessStat, IoCounters, MemoryUsage, NetworkCounters, ProcessFiles, ProcessIo,
-        ProcessStat, ResourceProvider,
+        GpuProcessStat, IoCounters, MemoryUsage, NetworkCounters, OwnedProcess, ProcessFiles,
+        ProcessIo, ProcessScan, ProcessStat, ResourceProvider,
     },
 };
 
 #[derive(Debug, Default)]
-pub(super) struct LinuxResourceProvider;
+pub(super) struct LinuxResourceProvider {
+    /// Following `map_files` links requires CAP_CHECKPOINT_RESTORE (or
+    /// CAP_SYS_ADMIN). Without it every mapping costs a readlink plus a denied
+    /// stat and yields nothing; a capability cannot appear later in this
+    /// process, so the first denial ends mapped-file scanning.
+    mapped_files_denied: AtomicBool,
+}
 
 impl EnergyProvider for LinuxResourceProvider {
     fn rapl_zones(&self) -> HashMap<PathBuf, (u64, u64)> {
@@ -57,8 +64,21 @@ impl ResourceProvider for LinuxResourceProvider {
         (total, logical_cpus.max(1))
     }
 
-    fn processes(&self) -> HashMap<u32, ProcessStat> {
-        read_processes(parse_process_stat)
+    fn scan(&self) -> ProcessScan {
+        let mut scan = ProcessScan::default();
+        for (pid, process) in scan_processes(parse_process_stat) {
+            scan.processes.insert(pid, process.stat);
+            if process.owned {
+                scan.owned.insert(
+                    pid,
+                    OwnedProcess {
+                        cgroup: process.cgroup,
+                        zombie: process.zombie,
+                    },
+                );
+            }
+        }
+        scan
     }
 
     fn process_memory(&self, pid: u32) -> MemoryUsage {
@@ -81,7 +101,7 @@ impl ResourceProvider for LinuxResourceProvider {
         };
         ProcessFiles {
             open,
-            mapped: read_open_files(&format!("/proc/{pid}/map_files")).unwrap_or_default(),
+            mapped: self.read_mapped_files(pid),
             fd_available: true,
         }
     }
@@ -113,23 +133,6 @@ impl ResourceProvider for LinuxResourceProvider {
 
     fn process_cgroup(&self, pid: u32) -> Option<String> {
         process_cgroup(pid)
-    }
-
-    fn owned_process_cgroups(&self, processes: &HashMap<u32, ProcessStat>) -> HashMap<u32, String> {
-        let Ok(current) = fs::metadata("/proc/self") else {
-            return HashMap::new();
-        };
-        let uid = current.uid();
-        processes
-            .keys()
-            .filter_map(|&pid| {
-                let metadata = fs::metadata(format!("/proc/{pid}")).ok()?;
-                (metadata.uid() == uid)
-                    .then(|| process_cgroup(pid))
-                    .flatten()
-                    .map(|path| (pid, path))
-            })
-            .collect()
     }
 
     fn cgroup_counters(&self, path: &str) -> Option<CgroupCounters> {
@@ -382,6 +385,32 @@ fn selected_values<'a, const N: usize>(
     values
 }
 
+impl LinuxResourceProvider {
+    fn read_mapped_files(&self, pid: u32) -> HashMap<DiskFileId, DiskFile> {
+        if self.mapped_files_denied.load(Ordering::Relaxed) {
+            return HashMap::new();
+        }
+        let Ok(entries) = fs::read_dir(format!("/proc/{pid}/map_files")) else {
+            return HashMap::new();
+        };
+        let mut files = HashMap::new();
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(link) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            match fs::metadata(entry.path()) {
+                Ok(metadata) => files.extend(disk_file(&link, &metadata)),
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    self.mapped_files_denied.store(true, Ordering::Relaxed);
+                    return HashMap::new();
+                }
+                Err(_) => {}
+            }
+        }
+        files
+    }
+}
+
 fn read_open_files(directory: &str) -> Option<HashMap<DiskFileId, DiskFile>> {
     let entries = fs::read_dir(directory).ok()?;
     Some(
@@ -389,22 +418,25 @@ fn read_open_files(directory: &str) -> Option<HashMap<DiskFileId, DiskFile>> {
             .filter_map(Result::ok)
             .filter_map(|entry| {
                 let link = fs::read_link(entry.path()).ok()?;
-                let metadata = fs::metadata(entry.path()).ok()?;
-                metadata.file_type().is_file().then(|| {
-                    (
-                        DiskFileId {
-                            device: metadata.dev(),
-                            inode: metadata.ino(),
-                        },
-                        DiskFile {
-                            bytes: metadata.blocks().saturating_mul(512),
-                            temporary: temporary_path(&link),
-                        },
-                    )
-                })
+                disk_file(&link, &fs::metadata(entry.path()).ok()?)
             })
             .collect(),
     )
+}
+
+fn disk_file(link: &Path, metadata: &fs::Metadata) -> Option<(DiskFileId, DiskFile)> {
+    metadata.file_type().is_file().then(|| {
+        (
+            DiskFileId {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+            DiskFile {
+                bytes: metadata.blocks().saturating_mul(512),
+                temporary: temporary_path(link),
+            },
+        )
+    })
 }
 
 fn temporary_path(path: &Path) -> bool {

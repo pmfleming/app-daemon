@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use zbus::OwnedObjectPath;
 
@@ -21,13 +21,42 @@ type Unit = (
     String,
     OwnedObjectPath,
 );
-struct Manager;
+#[derive(Clone)]
+struct Manager {
+    // Whether the service is already running when the daemon lists units.
+    listed: Arc<AtomicBool>,
+    // Bus names of daemon connections that subscribed to or listed units.
+    subscribers: Arc<std::sync::Mutex<Vec<String>>>,
+    listings: Arc<std::sync::Mutex<Vec<String>>>,
+}
+impl Default for Manager {
+    fn default() -> Self {
+        Self {
+            listed: Arc::new(AtomicBool::new(true)),
+            subscribers: Arc::default(),
+            listings: Arc::default(),
+        }
+    }
+}
 #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
 impl Manager {
+    fn subscribe(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
+        self.subscribers
+            .lock()
+            .unwrap()
+            .push(header.sender().map(ToString::to_string).unwrap_or_default());
+    }
     fn get_unit(&self, _name: &str) -> OwnedObjectPath {
         PATH.try_into().unwrap()
     }
-    fn list_units(&self) -> Vec<Unit> {
+    fn list_units(&self, #[zbus(header)] header: zbus::message::Header<'_>) -> Vec<Unit> {
+        self.listings
+            .lock()
+            .unwrap()
+            .push(header.sender().map(ToString::to_string).unwrap_or_default());
+        if !self.listed.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
         vec![(
             "app-ok@123.service".into(),
             "fixture".into(),
@@ -98,11 +127,20 @@ async fn manager(
     mode: Arc<AtomicUsize>,
     reads: Arc<AtomicUsize>,
 ) -> Result<zbus::Connection> {
+    manager_with(session, pid, mode, reads, Manager::default()).await
+}
+async fn manager_with(
+    session: &Session,
+    pid: u32,
+    mode: Arc<AtomicUsize>,
+    reads: Arc<AtomicUsize>,
+    units: Manager,
+) -> Result<zbus::Connection> {
     let connection = session.other_connection().await?;
     let pid_reads = Arc::default();
     connection
         .object_server()
-        .at("/org/freedesktop/systemd1", Manager)
+        .at("/org/freedesktop/systemd1", units)
         .await?;
     connection
         .object_server()
@@ -323,6 +361,74 @@ async fn restart_recovery_rejects_stale_unstable_and_malformed_unit_identity() -
     }
     mode.store(0, Ordering::SeqCst);
     wait_owned(&session, 1).await?;
+    app.kill().await?;
+    session.shutdown().await
+}
+
+#[tokio::test]
+async fn started_service_job_is_claimed_without_waiting_for_a_full_listing() -> Result<()> {
+    let mut session = Session::start(true).await?;
+    let mut app = tokio::process::Command::new(tool("sleep")?)
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = app.id().context("app pid")?;
+    let units = Manager {
+        listed: Arc::new(AtomicBool::new(false)),
+        subscribers: Arc::default(),
+        listings: Arc::default(),
+    };
+    let connection = manager_with(
+        &session,
+        pid,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::default(),
+        units.clone(),
+    )
+    .await?;
+    // The user manager exists before the daemon subscribes, as in a session.
+    session.restart().await?;
+    session
+        .compositor
+        .set(&json!([window("0x900", pid)]).to_string());
+    // Only the restarted daemon can subscribe: the first one started before
+    // the manager existed and polls instead. Wait for its initial listing.
+    let daemon = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let subscribed = units.subscribers.lock().unwrap().first().cloned();
+            if let Some(sender) = subscribed
+                && units.listings.lock().unwrap().contains(&sender)
+            {
+                return sender;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("initial listing")?;
+    wait_owned(&session, 0).await?;
+    // The service starts after the full listing; only its job signal reports it.
+    units.listed.store(true, Ordering::SeqCst);
+    connection
+        .emit_signal(
+            None::<&str>,
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "JobRemoved",
+            &(
+                1_u32,
+                OwnedObjectPath::try_from("/org/freedesktop/systemd1/job/1")?,
+                "app-ok@123.service",
+                "done",
+            ),
+        )
+        .await?;
+    wait_owned(&session, 1).await?;
+    let listings = units.listings.lock().unwrap().clone();
+    assert_eq!(
+        listings.iter().filter(|sender| **sender == daemon).count(),
+        1
+    );
     app.kill().await?;
     session.shutdown().await
 }

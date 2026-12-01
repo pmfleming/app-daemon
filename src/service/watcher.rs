@@ -65,9 +65,19 @@ impl<W> WatchRecovery<W> {
         create: impl FnOnce() -> Result<W, E>,
     ) {
         // Repair before the periodic snapshot, without postponing pending retries.
-        if self.watcher.is_some() {
-            self.rebuild(now);
-            let _ = self.attempt(now, create);
+        // Replace a healthy watcher in place: the new watch is installed before
+        // the old one is dropped, so the caller's single rescan closes the gap.
+        // Never schedule a retry rescan for a watcher that did not fail.
+        if self.watcher.is_none() {
+            return;
+        }
+        match create() {
+            Ok(watcher) => self.watcher = Some(watcher),
+            Err(error) => {
+                self.watcher = None;
+                self.recovery.failed(now);
+                tracing::warn!(%error, "catalog watcher unavailable; polling continues, retry scheduled");
+            }
         }
     }
 

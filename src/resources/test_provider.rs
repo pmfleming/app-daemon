@@ -1,6 +1,7 @@
 use super::provider::{
     BatterySample, CgroupCounters, DiskBreakdown, EnergyProvider, GpuProcessStat, MemoryUsage,
-    NetworkCounters, ProcessFiles, ProcessIo, ProcessStat, ResourceProvider,
+    NetworkCounters, OwnedProcess, ProcessFiles, ProcessIo, ProcessScan, ProcessStat,
+    ResourceProvider,
 };
 use std::sync::{
     Mutex,
@@ -48,8 +49,25 @@ impl ResourceProvider for TestProvider {
     fn system_cpu(&self) -> (u64, usize) {
         (self.state.lock().unwrap().system_ticks, 1)
     }
-    fn processes(&self) -> HashMap<u32, ProcessStat> {
-        self.state.lock().unwrap().processes.clone()
+    fn scan(&self) -> ProcessScan {
+        let state = self.state.lock().unwrap();
+        ProcessScan {
+            processes: state.processes.clone(),
+            owned: state
+                .cgroups
+                .iter()
+                .filter(|(pid, _)| state.processes.contains_key(pid))
+                .map(|(&pid, path)| {
+                    (
+                        pid,
+                        OwnedProcess {
+                            cgroup: Some(path.clone()),
+                            zombie: false,
+                        },
+                    )
+                })
+                .collect(),
+        }
     }
     fn process_memory(&self, pid: u32) -> MemoryUsage {
         self.state
@@ -100,16 +118,6 @@ impl ResourceProvider for TestProvider {
     }
     fn process_cgroup(&self, pid: u32) -> Option<String> {
         self.state.lock().unwrap().cgroups.get(&pid).cloned()
-    }
-    fn owned_process_cgroups(&self, processes: &HashMap<u32, ProcessStat>) -> HashMap<u32, String> {
-        self.state
-            .lock()
-            .unwrap()
-            .cgroups
-            .iter()
-            .filter(|(pid, _)| processes.contains_key(pid))
-            .map(|(&pid, path)| (pid, path.clone()))
-            .collect()
     }
     fn cgroup_counters(&self, _: &str) -> Option<CgroupCounters> {
         None

@@ -1,6 +1,6 @@
 use super::{
     ProcessIdentity, ResourceSnapshot,
-    provider::{ProcessStat, ResourceProvider},
+    provider::{ProcessScan, ProcessStat, ResourceProvider},
 };
 use crate::{
     catalog::Catalog,
@@ -32,7 +32,7 @@ impl super::ResourceSampler {
         active_targets: &HashMap<String, Vec<u32>>,
     ) -> ResourceSnapshot {
         self.sample_with(|provider, _| {
-            let processes = provider.processes();
+            let processes = provider.scan().processes;
             let targets = Targets {
                 roots: active_targets.clone(),
                 owners: HashMap::new(),
@@ -44,16 +44,32 @@ impl super::ResourceSampler {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn sample_for_applications(
         &mut self,
         windows: &HashMap<String, Vec<u32>>,
         catalog: &Catalog,
         ownership: &crate::ownership::Snapshot,
     ) -> ResourceSnapshot {
+        let scan = self.scan();
+        self.sample_scanned(windows, catalog, ownership, scan)
+    }
+
+    /// One procfs pass, shared with launch ownership reconciliation.
+    pub(crate) fn scan(&self) -> ProcessScan {
+        self.provider.scan()
+    }
+
+    pub(crate) fn sample_scanned(
+        &mut self,
+        windows: &HashMap<String, Vec<u32>>,
+        catalog: &Catalog,
+        ownership: &crate::ownership::Snapshot,
+        scan: ProcessScan,
+    ) -> ResourceSnapshot {
         self.sample_with(|provider, known| {
-            let processes = provider.processes();
-            let targets = known.discover(provider, windows, &processes, catalog, ownership);
-            ProcessSample::discover(provider, targets, processes, Some(catalog))
+            let targets = known.discover(&scan, windows, catalog, ownership);
+            ProcessSample::discover(provider, targets, scan.processes, Some(catalog))
         })
     }
 }
@@ -170,13 +186,13 @@ fn specific_application_cgroup(path: &str) -> bool {
 impl KnownRoots {
     fn discover(
         &mut self,
-        provider: &dyn ResourceProvider,
+        scan: &ProcessScan,
         windows: &HashMap<String, Vec<u32>>,
-        processes: &HashMap<u32, ProcessStat>,
         catalog: &Catalog,
         ownership: &crate::ownership::Snapshot,
     ) -> Targets {
-        let (mut members, mut owners) = scoped_members(provider, processes, catalog);
+        let processes = &scan.processes;
+        let (mut members, mut owners) = scoped_members(scan, catalog);
         apply_ownership(&mut members, &mut owners, processes, ownership);
         self.restore(&mut members, &owners, windows, processes);
         for (id, pids) in windows {
@@ -263,20 +279,16 @@ fn apply_ownership(
     }
 }
 
-fn scoped_members(
-    provider: &dyn ResourceProvider,
-    processes: &HashMap<u32, ProcessStat>,
-    catalog: &Catalog,
-) -> (Members, Owners) {
+fn scoped_members(scan: &ProcessScan, catalog: &Catalog) -> (Members, Owners) {
     // Resolve each unique cgroup only once, without cloning its catalog ID.
-    let mut groups = HashMap::<String, Vec<u32>>::new();
-    for (pid, path) in provider.owned_process_cgroups(processes) {
+    let mut groups = HashMap::<&str, Vec<u32>>::new();
+    for (pid, path) in scan.owned_cgroups() {
         groups.entry(path).or_default().push(pid);
     }
     let mut members = Members::new();
     let mut owners = Owners::new();
     for (path, pids) in groups {
-        if let Some(id) = catalog.target_for_cgroup(&path) {
+        if let Some(id) = catalog.target_for_cgroup(path) {
             let owner = Arc::<str>::from(id);
             owners.extend(pids.iter().map(|&pid| (pid, Arc::clone(&owner))));
             members.entry(id.to_owned()).or_default().extend(pids);

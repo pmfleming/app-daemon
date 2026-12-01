@@ -246,7 +246,7 @@ impl super::ApplicationService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remember(target, receipt.ownership_roots());
-        self.update_ownership(false, refresh).await;
+        self.update_ownership(refresh).await;
     }
 }
 
@@ -263,7 +263,7 @@ impl PreparedAction {
         } = self;
         // The caller holds the application's launch lock. Never use a cached window
         // baseline: a preceding launch or compositor event may not have reconciled yet.
-        service.refresh_ownership(false).await;
+        service.refresh_ownership().await;
         let ownership = service.ownership_snapshot();
         let windows = Snapshot::load().await;
         let progress = LaunchProgress {

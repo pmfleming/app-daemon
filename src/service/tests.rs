@@ -215,3 +215,73 @@ pub(super) fn close_missing(expected_revision: Option<u64>) -> ExecuteParams {
         request_id: None,
     }
 }
+
+#[test]
+fn resource_sampling_is_active_only_after_recent_demand() {
+    use super::{
+        ACTIVE_RESOURCE_SAMPLE_INTERVAL, BACKGROUND_RESOURCE_SAMPLE_INTERVAL,
+        RESOURCE_DEMAND_WINDOW, ResourceSamplingPolicy,
+    };
+    let now = std::time::Instant::now();
+    let mut policy = ResourceSamplingPolicy::default();
+    // Without any client demand the daemon samples once per minute: once per
+    // energy bucket, splitting each interval across the 15 s history buckets.
+    assert_eq!(policy.interval(now), BACKGROUND_RESOURCE_SAMPLE_INTERVAL);
+    assert_eq!(
+        BACKGROUND_RESOURCE_SAMPLE_INTERVAL,
+        std::time::Duration::from_secs(60)
+    );
+    policy.mark_demand(now);
+    assert_eq!(policy.interval(now), ACTIVE_RESOURCE_SAMPLE_INTERVAL);
+    assert_eq!(
+        policy.interval(now + RESOURCE_DEMAND_WINDOW - std::time::Duration::from_millis(1)),
+        ACTIVE_RESOURCE_SAMPLE_INTERVAL
+    );
+    assert_eq!(
+        policy.interval(now + RESOURCE_DEMAND_WINDOW),
+        BACKGROUND_RESOURCE_SAMPLE_INTERVAL
+    );
+}
+
+#[tokio::test]
+async fn demand_and_resume_interrupt_a_background_sampling_wait() {
+    use futures::{pin_mut, poll};
+    use std::time::{Duration, Instant};
+
+    let service = ApplicationService::build(false);
+    let (resume, mut resumes) = tokio::sync::watch::channel(0_u64);
+    resumes.borrow_and_update();
+    // Sampled three seconds ago: due at the active rate, not the background one.
+    let last = Some(Instant::now() - Duration::from_secs(3));
+    {
+        let waiting = super::resource_sample_due(&service, last, &mut resumes);
+        pin_mut!(waiting);
+        assert!(poll!(&mut waiting).is_pending());
+        // Opening the launcher must not wait for the next background sample.
+        service.mark_resource_demand();
+        assert!(!waiting.await, "demand re-evaluates the deadline");
+    }
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            super::resource_sample_due(&service, last, &mut resumes)
+        )
+        .await
+        .unwrap()
+    );
+    // Without demand, a resume still samples at once to reset counters.
+    *service.resource_sampling.lock().unwrap() = super::ResourceSamplingPolicy::default();
+    let just_sampled = Some(Instant::now());
+    {
+        let waiting = super::resource_sample_due(&service, just_sampled, &mut resumes);
+        pin_mut!(waiting);
+        assert!(poll!(&mut waiting).is_pending());
+        resume.send_replace(1);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await
+                .unwrap()
+        );
+    }
+    service.shutdown().await;
+}

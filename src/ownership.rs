@@ -8,30 +8,37 @@ use std::{
 use crate::{
     catalog::Catalog,
     process::{
-        Identity, Process, live_process_children, parse_process, process_cgroup, process_identity,
-        read_processes,
+        Identity, Process, ScannedProcess, live_process_children, parse_process, process_identity,
+        scan_processes,
     },
 };
 
 mod systemd;
 #[cfg(test)]
 mod tests;
-pub(crate) use systemd::recover;
+pub(crate) use systemd::{Recovery as SystemdRecovery, Tracker as SystemdTracker};
 
+/// Live processes owned by this user, each with the cgroup read from the same
+/// process handle as its identity.
 pub(crate) fn processes() -> HashMap<u32, Process> {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(own) = std::fs::metadata("/proc/self") else {
-        return HashMap::new();
-    };
-    let mut processes = read_processes(parse_process);
-    processes.retain(|pid, process| {
-        if !std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == own.uid()) {
-            return false;
-        }
-        process.cgroup = process_cgroup(*pid);
-        process_identity(*pid) == Some((*pid, process.start))
-    });
-    processes
+    owned_processes(scan_processes(parse_process))
+}
+
+pub(crate) fn owned_processes(
+    scan: impl IntoIterator<Item = (u32, ScannedProcess<Process>)>,
+) -> HashMap<u32, Process> {
+    scan.into_iter()
+        .filter(|(_, process)| process.owned && !process.zombie)
+        .map(|(pid, process)| {
+            (
+                pid,
+                Process {
+                    cgroup: process.cgroup,
+                    ..process.stat
+                },
+            )
+        })
+        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -88,6 +95,16 @@ impl Ownership {
                 .or_default()
                 .insert(target.to_owned());
         }
+    }
+
+    /// Remember recovered service claims; true when any was not yet anchored,
+    /// so repeated recovery of the same services needs no reconciliation.
+    pub(crate) fn claim(&mut self, claims: impl IntoIterator<Item = (String, Identity)>) -> bool {
+        let mut added = false;
+        for (target, identity) in claims {
+            added |= self.anchors.entry(identity).or_default().insert(target);
+        }
+        added
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {

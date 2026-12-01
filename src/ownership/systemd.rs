@@ -1,11 +1,17 @@
 //! Bounded recovery from live user-manager services, never ExecMainPID history.
+//!
+//! One long-lived session-bus connection observes the user manager. A service
+//! obtains a new main process only through a start or restart job, so completed
+//! `JobRemoved` signals drive targeted recovery of catalog services. A slow full
+//! `ListUnits` reconciliation (and one after every (re)connection, resume or
+//! catalog change) covers signals lost while disconnected or lagging.
 use crate::{
     catalog::Catalog,
     process::{Identity, process_identity},
 };
 use futures::{StreamExt, stream};
 use std::time::Duration;
-use zbus::OwnedObjectPath;
+use zbus::{OwnedObjectPath, proxy::SignalStream};
 
 type Unit = (
     String,
@@ -20,57 +26,132 @@ type Unit = (
     OwnedObjectPath,
 );
 const BUS: &str = "org.freedesktop.systemd1";
+const MANAGER_PATH: &str = "/org/freedesktop/systemd1";
+const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(crate) async fn recover(catalog: &Catalog) -> Vec<(String, Identity)> {
-    // A missing/unresponsive manager must not block sampling or startup. Claims
-    // already observed remain valid for their process lifetime during an outage.
-    let mut recovered = Vec::new();
-    let _ = tokio::time::timeout(
-        Duration::from_secs(2),
-        recover_inner(catalog, &mut recovered),
-    )
-    .await;
-    recovered
+pub(crate) struct Tracker {
+    connection: zbus::Connection,
+    manager: zbus::Proxy<'static>,
 }
 
-async fn recover_inner(catalog: &Catalog, recovered: &mut Vec<(String, Identity)>) -> Option<()> {
-    let connection = zbus::Connection::session().await.ok()?;
-    let manager = zbus::Proxy::new(
-        &connection,
-        BUS,
-        "/org/freedesktop/systemd1",
-        "org.freedesktop.systemd1.Manager",
-    )
-    .await
-    .ok()?;
-    let units: Vec<Unit> = manager.call("ListUnits", &()).await.ok()?;
-    let candidates = units.into_iter().filter_map(|unit| {
-        if unit.3 != "active" || !unit.0.ends_with(".service") {
-            return None;
-        }
-        Some((catalog.target_for_cgroup(&unit.0)?.to_owned(), unit.6))
-    });
-    let mut claims = stream::iter(candidates)
-        .map(|(target, path)| {
-            let connection = &connection;
-            async move {
+/// The result of one recovery pass.
+#[derive(Debug, Default)]
+pub(crate) struct Recovery {
+    pub(crate) claims: Vec<(String, Identity)>,
+    /// An active catalog service yielded no verified claim (manager timeout,
+    /// start-up race, restart during observation): worth an early retry.
+    pub(crate) incomplete: bool,
+}
+
+impl Tracker {
+    /// Connect once. With `jobs`, the manager reports every completed job for
+    /// this connection's lifetime; without, callers must poll.
+    pub(crate) async fn connect() -> Option<(Self, Option<SignalStream<'static>>)> {
+        let connection = zbus::Connection::session().await.ok()?;
+        let manager = zbus::proxy::Builder::<zbus::Proxy<'static>>::new(&connection)
+            .destination(BUS)
+            .path(MANAGER_PATH)
+            .interface(MANAGER)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .ok()?;
+        // Install the match before subscribing so no completion is missed.
+        // Successful completions only; the bus filters out everything else.
+        let jobs = manager
+            .receive_signal_with_args("JobRemoved", &[(3, "done")])
+            .await
+            .ok();
+        // The manager only emits job signals once a client subscribed; the
+        // subscription ends with this connection.
+        let subscribed = matches!(
+            tokio::time::timeout(RECOVERY_TIMEOUT, manager.call::<_, _, ()>("Subscribe", &()))
+                .await,
+            Ok(Ok(()))
+        );
+        let tracker = Self {
+            connection,
+            manager,
+        };
+        Some((tracker, jobs.filter(|_| subscribed)))
+    }
+
+    /// Claims for every active catalog service. Bounded: a missing or
+    /// unresponsive manager must not block ownership; claims already observed
+    /// remain valid for their process lifetime during an outage.
+    pub(crate) async fn recover_all(&self, catalog: &Catalog) -> Recovery {
+        let mut recovery = Recovery::default();
+        let complete = tokio::time::timeout(
+            RECOVERY_TIMEOUT,
+            self.recover_all_inner(catalog, &mut recovery),
+        )
+        .await;
+        recovery.incomplete |= !matches!(complete, Ok(Some(())));
+        recovery
+    }
+
+    async fn recover_all_inner(&self, catalog: &Catalog, recovery: &mut Recovery) -> Option<()> {
+        let units: Vec<Unit> = self.manager.call("ListUnits", &()).await.ok()?;
+        let candidates = units.into_iter().filter_map(|unit| {
+            if unit.3 != "active" || !unit.0.ends_with(".service") {
+                return None;
+            }
+            Some((catalog.target_for_cgroup(&unit.0)?.to_owned(), unit.6))
+        });
+        let mut claims = stream::iter(candidates)
+            .map(|(target, path)| async move {
                 let identity = tokio::time::timeout(
                     Duration::from_millis(250),
-                    live_main_process(connection, path),
+                    live_main_process(&self.connection, path),
                 )
                 .await
                 .ok()
                 .flatten()?;
                 Some((target, identity))
+            })
+            .buffer_unordered(8);
+        while let Some(claim) = claims.next().await {
+            match claim {
+                Some(claim) => recovery.claims.push(claim),
+                None => recovery.incomplete = true,
             }
+        }
+        Some(())
+    }
+
+    /// Recover one completed job, if its unit is a service naming a catalog
+    /// target; other jobs need no manager calls at all.
+    pub(crate) async fn recover_job(&self, catalog: &Catalog, job: &zbus::Message) -> Recovery {
+        let Some(unit) = completed_service(job) else {
+            return Recovery::default();
+        };
+        let Some(target) = catalog.target_for_cgroup(&unit).map(str::to_owned) else {
+            return Recovery::default();
+        };
+        let claim = tokio::time::timeout(RECOVERY_TIMEOUT, async {
+            let path: OwnedObjectPath =
+                self.manager.call("GetUnit", &(unit.as_str(),)).await.ok()?;
+            live_main_process(&self.connection, path).await
         })
-        .buffer_unordered(8);
-    while let Some(claim) = claims.next().await {
-        if let Some(claim) = claim {
-            recovered.push(claim);
+        .await
+        .ok()
+        .flatten();
+        Recovery {
+            incomplete: claim.is_none(),
+            claims: claim
+                .map(|identity| (target, identity))
+                .into_iter()
+                .collect(),
         }
     }
-    Some(())
+}
+
+/// `JobRemoved(u id, o job, s unit, s result)` for a service unit.
+pub(crate) fn completed_service(job: &zbus::Message) -> Option<String> {
+    let (_, _, unit, result): (u32, OwnedObjectPath, String, String) =
+        job.body().deserialize().ok()?;
+    (result == "done" && unit.ends_with(".service")).then_some(unit)
 }
 
 async fn live_main_process(
@@ -118,4 +199,30 @@ async fn uncached_proxy<'a>(
         .build()
         .await
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::completed_service;
+
+    fn job(unit: &str, result: &str) -> zbus::Message {
+        zbus::Message::signal(super::MANAGER_PATH, super::MANAGER, "JobRemoved")
+            .build(&(
+                7_u32,
+                zbus::ObjectPath::try_from("/org/freedesktop/systemd1/job/7").unwrap(),
+                unit,
+                result,
+            ))
+            .unwrap()
+    }
+
+    #[test]
+    fn only_completed_service_jobs_trigger_recovery() {
+        assert_eq!(
+            completed_service(&job("app-editor@autostart.service", "done")).as_deref(),
+            Some("app-editor@autostart.service")
+        );
+        assert_eq!(completed_service(&job("app-editor.scope", "done")), None);
+        assert_eq!(completed_service(&job("editor.service", "failed")), None);
+    }
 }

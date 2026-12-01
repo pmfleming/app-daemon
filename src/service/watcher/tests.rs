@@ -192,3 +192,22 @@ async fn selected_batches_finish_before_polling_and_closed_streams_do_not_spin()
     pin_mut!(waiting);
     assert!(poll!(&mut waiting).is_pending());
 }
+
+#[test]
+fn periodic_repair_replaces_a_healthy_watcher_without_a_retry_rescan() {
+    let now = Instant::now();
+    let mut watch = WatchRecovery::<u8>::new(now);
+    watch.attempt(now, || Ok::<_, &str>(1)).unwrap();
+    let poll = now + Duration::from_secs(300);
+    watch.repair(poll, || Ok::<_, &str>(2));
+    // Replaced in place: no pending retry, so no second catalog rescan follows.
+    assert_eq!(watch.watcher, Some(2));
+    assert_eq!(watch.retry_deadline(), None);
+    // A healthy replacement keeps the backoff state of a long-lived watcher.
+    watch.repair(poll + Duration::from_secs(300), || Err("unavailable"));
+    assert_eq!(watch.watcher, None);
+    assert_eq!(
+        watch.retry_deadline(),
+        Some(poll + Duration::from_secs(301))
+    );
+}
