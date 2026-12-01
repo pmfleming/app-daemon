@@ -89,20 +89,18 @@ impl super::database::Database {
 
     async fn prune(&self, now: u64) -> Result<()> {
         let connection = &self.store.connection;
-        connection
-            .execute(
-                "DELETE FROM resource_points WHERE timestamp_ms < ?",
-                [timestamp(now.saturating_sub(RETENTION_MILLISECONDS))?],
-            )
-            .await?;
-        connection
-            .execute(
-                "DELETE FROM energy_points WHERE timestamp_ms < ?",
-                [timestamp(
-                    now.saturating_sub(ENERGY_RETENTION_MILLISECONDS),
-                )?],
-            )
-            .await?;
+        for (table, retention) in [
+            ("resource_points", RETENTION_MILLISECONDS),
+            ("energy_points", ENERGY_RETENTION_MILLISECONDS),
+        ] {
+            let cutoff = timestamp(now.saturating_sub(retention))?;
+            connection
+                .execute(
+                    format!("DELETE FROM {table} WHERE timestamp_ms < ?"),
+                    [cutoff],
+                )
+                .await?;
+        }
         connection.execute("DELETE FROM cursor_epochs WHERE NOT EXISTS (SELECT 1 FROM resource_points WHERE resource_points.target_id=cursor_epochs.target_id)", ()).await?;
         Ok(())
     }
