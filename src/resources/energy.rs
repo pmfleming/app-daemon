@@ -172,14 +172,14 @@ mod tests {
         ] {
             let provider = TestProvider::default();
             let mut sampler = EnergySampler::default();
-            provider.state.lock().unwrap().rapl = zones(previous, maximum);
+            provider.state().rapl = zones(previous, maximum);
             assert_eq!(sampler.rapl_energy_mwh(&provider), None);
-            provider.state.lock().unwrap().rapl = zones(current, maximum);
+            provider.state().rapl = zones(current, maximum);
             assert_eq!(
                 sampler.rapl_energy_mwh(&provider),
                 Some(expected as f64 / 3_600_000.0)
             );
-            provider.state.lock().unwrap().rapl.clear();
+            provider.state().rapl.clear();
             assert_eq!(sampler.rapl_energy_mwh(&provider), None);
         }
     }

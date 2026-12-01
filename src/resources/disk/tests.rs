@@ -91,7 +91,7 @@ fn disk_cache_retains_completed_sizes_retries_failures_and_discards_removed_targ
 #[test]
 fn blocked_disk_work_is_bounded_without_stalling_resource_publication() {
     let provider = Arc::new(TestProvider::default());
-    provider.state.lock().unwrap().processes.insert(
+    provider.state().processes.insert(
         42,
         ProcessStat {
             parent_pid: 1,

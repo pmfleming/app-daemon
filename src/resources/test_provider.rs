@@ -36,9 +36,18 @@ pub(super) struct TestState {
     pub cgroups: HashMap<u32, String>,
 }
 
+impl TestProvider {
+    /// The fixture state; a test that panicked while editing it still shares it.
+    pub fn state(&self) -> std::sync::MutexGuard<'_, TestState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 impl EnergyProvider for TestProvider {
     fn rapl_zones(&self) -> HashMap<PathBuf, (u64, u64)> {
-        self.state.lock().unwrap().rapl.clone()
+        self.state().rapl.clone()
     }
     fn batteries(&self) -> BatterySample {
         BatterySample::default()
@@ -47,10 +56,10 @@ impl EnergyProvider for TestProvider {
 
 impl ResourceProvider for TestProvider {
     fn system_cpu(&self) -> (u64, usize) {
-        (self.state.lock().unwrap().system_ticks, 1)
+        (self.state().system_ticks, 1)
     }
     fn scan(&self) -> ProcessScan {
-        let state = self.state.lock().unwrap();
+        let state = self.state();
         ProcessScan {
             processes: state.processes.clone(),
             owned: state
@@ -70,34 +79,20 @@ impl ResourceProvider for TestProvider {
         }
     }
     fn process_memory(&self, pid: u32) -> MemoryUsage {
-        self.state
-            .lock()
-            .unwrap()
-            .memory
-            .get(&pid)
-            .copied()
-            .unwrap_or_default()
+        self.state().memory.get(&pid).copied().unwrap_or_default()
     }
     fn process_io(&self, pid: u32) -> Option<ProcessIo> {
-        self.state.lock().unwrap().io.get(&pid).copied()
+        self.state().io.get(&pid).copied()
     }
     fn process_files(&self, pid: u32) -> ProcessFiles {
-        self.state
-            .lock()
-            .unwrap()
-            .files
-            .get(&pid)
-            .cloned()
-            .unwrap_or_default()
+        self.state().files.get(&pid).cloned().unwrap_or_default()
     }
     fn process_sockets(&self, pid: u32) -> Option<HashSet<u64>> {
-        self.state.lock().unwrap().sockets.get(&pid).cloned()
+        self.state().sockets.get(&pid).cloned()
     }
     fn network_counters(&self, inodes: &HashSet<u64>) -> Option<HashMap<u64, NetworkCounters>> {
         Some(
-            self.state
-                .lock()
-                .unwrap()
+            self.state()
                 .network
                 .as_ref()?
                 .iter()
@@ -107,9 +102,7 @@ impl ResourceProvider for TestProvider {
         )
     }
     fn gpu_processes(&self, pids: &HashSet<u32>) -> HashMap<u32, GpuProcessStat> {
-        self.state
-            .lock()
-            .unwrap()
+        self.state()
             .gpu
             .iter()
             .filter(|(pid, _)| pids.contains(pid))
@@ -117,15 +110,13 @@ impl ResourceProvider for TestProvider {
             .collect()
     }
     fn process_cgroup(&self, pid: u32) -> Option<String> {
-        self.state.lock().unwrap().cgroups.get(&pid).cloned()
+        self.state().cgroups.get(&pid).cloned()
     }
     fn cgroup_counters(&self, _: &str) -> Option<CgroupCounters> {
         None
     }
     fn cgroup_members(&self, path: &str) -> HashSet<u32> {
-        self.state
-            .lock()
-            .unwrap()
+        self.state()
             .cgroups
             .iter()
             .filter(|(_, group)| group.as_str() == path)
@@ -141,6 +132,6 @@ impl ResourceProvider for TestProvider {
         if let Some(gate) = gate {
             gate.wait();
         }
-        self.state.lock().unwrap().disk_usage
+        self.state().disk_usage
     }
 }

@@ -27,15 +27,13 @@ fn assert_rebaselined(usage: &crate::model::ResourceUsage) {
 
 fn set_rapl(provider: &TestProvider, zone: &std::path::Path, energy: u64) {
     provider
-        .state
-        .lock()
-        .unwrap()
+        .state()
         .rapl
         .insert(zone.into(), (energy, 1_000_000_000));
 }
 
 fn set_process(provider: &TestProvider, start_ticks: u64, bytes: u64, socket: u64) {
-    let mut state = provider.state.lock().unwrap();
+    let mut state = provider.state();
     state.system_ticks += 100;
     state.processes.insert(
         42,
@@ -95,7 +93,7 @@ fn set_process(provider: &TestProvider, start_ticks: u64, bytes: u64, socket: u6
 #[test]
 fn snapshots_keep_active_details_but_all_process_cpu_baselines() {
     let provider = Arc::new(TestProvider::default());
-    provider.state.lock().unwrap().processes = [1, 2]
+    provider.state().processes = [1, 2]
         .into_iter()
         .map(|pid| {
             (
@@ -117,7 +115,7 @@ fn snapshots_keep_active_details_but_all_process_cpu_baselines() {
     sampler.sample_for_targets(&HashMap::new());
     for roots in [vec![1], vec![2], vec![], vec![1, 2]] {
         {
-            let mut state = provider.state.lock().unwrap();
+            let mut state = provider.state();
             state.system_ticks += 40;
             state.processes.get_mut(&1).unwrap().total_ticks += 10;
             state.processes.get_mut(&2).unwrap().total_ticks += 30;
@@ -163,7 +161,7 @@ fn identity_changes_resume_and_exit_rebaseline_resource_caches() {
     set_process(&provider, 1, 250, 11);
     let opened = sampler.sample_for_targets(&targets).usage_for_roots([42]);
     assert_eq!(opened.network.network_receive_bytes, 250);
-    provider.state.lock().unwrap().network = None;
+    provider.state().network = None;
     let missing = sampler.sample_for_targets(&targets).usage_for_roots([42]);
     assert!(!missing.measurement.network_bytes_available);
     set_process(&provider, 1, 300, 11);
@@ -200,7 +198,7 @@ fn identity_changes_resume_and_exit_rebaseline_resource_caches() {
     );
     assert_eq!(next.energy_source, "rapl");
 
-    provider.state.lock().unwrap().processes.clear();
+    provider.state().processes.clear();
     sampler.sample_for_targets(&targets);
     set_process(&provider, 2, 1000, 20);
     let returned = sampler.sample_for_targets(&targets).usage_for_roots([42]);

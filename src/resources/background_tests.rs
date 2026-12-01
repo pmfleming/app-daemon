@@ -18,6 +18,31 @@ fn process(parent: u32, start: u64) -> ProcessStat {
     }
 }
 
+/// A sampler over a fixture of `(pid, parent, start)` processes and their
+/// owning cgroups.
+fn fixture(
+    processes: &[(u32, u32, u64)],
+    cgroups: &[(u32, &str)],
+) -> (Arc<TestProvider>, ResourceSampler) {
+    let provider = Arc::new(TestProvider::default());
+    {
+        let mut state = provider.state();
+        state.processes = processes
+            .iter()
+            .map(|&(pid, parent, start)| (pid, process(parent, start)))
+            .collect();
+        state.cgroups = cgroups
+            .iter()
+            .map(|&(pid, cgroup)| (pid, cgroup.into()))
+            .collect();
+    }
+    let sampler = ResourceSampler {
+        provider: provider.clone(),
+        ..Default::default()
+    };
+    (provider, sampler)
+}
+
 fn catalog() -> anyhow::Result<(tempfile::TempDir, Catalog)> {
     let dir = tempfile::tempdir()?;
     for (id, shortcut) in [
@@ -43,30 +68,21 @@ fn catalog() -> anyhow::Result<(tempfile::TempDir, Catalog)> {
 #[test]
 fn windowless_apps_are_discovered_published_and_added_to_history() -> anyhow::Result<()> {
     let (_dir, catalog) = catalog()?;
-    let provider = Arc::new(TestProvider::default());
-    {
-        let mut state = provider.state.lock().unwrap();
-        state.processes = HashMap::from([
-            (42, process(1, 100)),
-            (43, process(1, 101)), // Independent roots initially sharing a launcher.
-            (50, process(1, 200)),
-            (99, process(1, 1)),
-        ]);
-        state.cgroups = HashMap::from([
-            (42, "/app-launcher.service".into()),
-            (43, "/app-launcher.service".into()),
-            (50, "/org.example.Bus.service/worker".into()),
-            (
-                99,
-                "/user.slice/app-org.example.Shortcut@12345678.service".into(),
-            ),
-        ]);
-        state.system_ticks = 100;
-    }
-    let mut sampler = ResourceSampler {
-        provider: provider.clone(),
-        ..Default::default()
-    };
+    let (provider, mut sampler) = fixture(
+        &[
+            (42, 1, 100),
+            (43, 1, 101), // Independent roots initially sharing a launcher.
+            (50, 1, 200),
+            (99, 1, 1),
+        ],
+        &[
+            (42, "/app-launcher.service"),
+            (43, "/app-launcher.service"),
+            (50, "/org.example.Bus.service/worker"),
+            (99, "/user.slice/app-org.example.Shortcut@12345678.service"),
+        ],
+    );
+    provider.state().system_ticks = 100;
     let windows = HashMap::from([("org.example.App.desktop".into(), vec![42])]);
     let initial = sampler.sample_for_applications(&windows, &catalog, &Default::default());
     let usage = initial.usage_for_application("org.example.App.desktop", []);
@@ -77,7 +93,7 @@ fn windowless_apps_are_discovered_published_and_added_to_history() -> anyhow::Re
     assert_eq!(usage.measurement.attribution_method, "process-tree");
     sampler.previous_sample = Some(Instant::now() - std::time::Duration::from_secs(2));
     {
-        let mut state = provider.state.lock().unwrap();
+        let mut state = provider.state();
         state.system_ticks += 100;
         state.processes.get_mut(&42).unwrap().total_ticks += 20;
         for pid in [42, 43] {
@@ -160,12 +176,7 @@ fn windowless_apps_are_discovered_published_and_added_to_history() -> anyhow::Re
 fn ownership_follows_window_reassignment_and_survives_parent_exit_but_not_pid_reuse()
 -> anyhow::Result<()> {
     let (_dir, catalog) = catalog()?;
-    let provider = Arc::new(TestProvider::default());
-    provider.state.lock().unwrap().processes = HashMap::from([(42, process(1, 100))]);
-    let mut sampler = ResourceSampler {
-        provider: provider.clone(),
-        ..Default::default()
-    };
+    let (provider, mut sampler) = fixture(&[(42, 1, 100)], &[]);
     let windows = HashMap::from([("org.example.App.desktop".into(), vec![42])]);
     sampler.sample_for_applications(&windows, &catalog, &Default::default());
     let overlapping = HashMap::from([
@@ -183,22 +194,10 @@ fn ownership_follows_window_reassignment_and_survives_parent_exit_but_not_pid_re
     let windows = HashMap::from([("org.example.Other.desktop".into(), vec![42])]);
     let reassigned = sampler.sample_for_applications(&windows, &catalog, &Default::default());
     assert_eq!(reassigned.target_roots(), &windows);
-    provider
-        .state
-        .lock()
-        .unwrap()
-        .processes
-        .insert(43, process(42, 101));
+    provider.state().processes.insert(43, process(42, 101));
     sampler.sample_for_applications(&windows, &catalog, &Default::default());
-    provider.state.lock().unwrap().processes.remove(&42);
-    provider
-        .state
-        .lock()
-        .unwrap()
-        .processes
-        .get_mut(&43)
-        .unwrap()
-        .parent_pid = 1;
+    provider.state().processes.remove(&42);
+    provider.state().processes.get_mut(&43).unwrap().parent_pid = 1;
     let background =
         sampler.sample_for_applications(&HashMap::new(), &catalog, &Default::default());
     assert_eq!(
@@ -208,14 +207,7 @@ fn ownership_follows_window_reassignment_and_survives_parent_exit_but_not_pid_re
             .process_count,
         1
     );
-    provider
-        .state
-        .lock()
-        .unwrap()
-        .processes
-        .get_mut(&43)
-        .unwrap()
-        .start_ticks = 999;
+    provider.state().processes.get_mut(&43).unwrap().start_ticks = 999;
     let reused = sampler.sample_for_applications(&HashMap::new(), &catalog, &Default::default());
     assert!(reused.target_roots().is_empty());
     assert_ne!(background.runtime_revision(), reused.runtime_revision());
@@ -225,26 +217,20 @@ fn ownership_follows_window_reassignment_and_survives_parent_exit_but_not_pid_re
 #[test]
 fn separately_owned_child_applications_are_not_charged_to_the_parent() -> anyhow::Result<()> {
     let (_dir, catalog) = catalog()?;
-    let provider = Arc::new(TestProvider::default());
-    {
-        let mut state = provider.state.lock().unwrap();
-        state.processes = HashMap::from([
-            (42, process(1, 100)),
-            (43, process(42, 101)),
-            (44, process(43, 102)),
-            (45, process(44, 103)),
-            (46, process(45, 104)),
-        ]);
-        state.cgroups = HashMap::from([
-            (42, "/app-org.example.App.service".into()),
-            (43, "/app-org.example.Other.service".into()),
-            (45, "/app-org.example.App.service/reclaimed".into()),
-        ]);
-    }
-    let mut sampler = ResourceSampler {
-        provider,
-        ..Default::default()
-    };
+    let (_, mut sampler) = fixture(
+        &[
+            (42, 1, 100),
+            (43, 42, 101),
+            (44, 43, 102),
+            (45, 44, 103),
+            (46, 45, 104),
+        ],
+        &[
+            (42, "/app-org.example.App.service"),
+            (43, "/app-org.example.Other.service"),
+            (45, "/app-org.example.App.service/reclaimed"),
+        ],
+    );
     let snapshot = sampler.sample_for_applications(&HashMap::new(), &catalog, &Default::default());
     for (id, count) in [
         ("org.example.App.desktop", 3),
@@ -261,31 +247,29 @@ fn separately_owned_child_applications_are_not_charged_to_the_parent() -> anyhow
 fn verified_migrated_ownership_unifies_resources_without_borrowing_whole_host_scopes()
 -> anyhow::Result<()> {
     let (_dir, catalog) = catalog()?;
-    let provider = Arc::new(TestProvider::default());
-    {
-        let mut state = provider.state.lock().unwrap();
-        state.processes = HashMap::from([
-            (42, process(1, 100)),
-            (43, process(42, 101)),
-            (44, process(42, 102)),
-            (50, process(1, 200)),
-            (51, process(50, 201)),
-            (99, process(1, 999)),
-        ]);
-        state.cgroups = HashMap::from([
-            (42, "/app-org.example.Other-42.scope".into()),
-            (43, "/app-org.example.App@123.service".into()),
-            (44, "/app-org.example.Other-42.scope".into()),
-            (50, "/app-org.example.Other-50.scope".into()),
-            (51, "/app-org.example.Other-50.scope".into()),
+    let (provider, mut sampler) = fixture(
+        &[
+            (42, 1, 100),
+            (43, 42, 101),
+            (44, 42, 102),
+            (50, 1, 200),
+            (51, 50, 201),
+            (99, 1, 999),
+        ],
+        &[
+            (42, "/app-org.example.Other-42.scope"),
+            (43, "/app-org.example.App@123.service"),
+            (44, "/app-org.example.Other-42.scope"),
+            (50, "/app-org.example.Other-50.scope"),
+            (51, "/app-org.example.Other-50.scope"),
             // Another process sharing the migrated scope is not a descendant.
-            (99, "/app-org.example.Other-42.scope".into()),
-        ]);
-    }
+            (99, "/app-org.example.Other-42.scope"),
+        ],
+    );
     let mut ownership = crate::ownership::Ownership::default();
     ownership.remember("org.example.App.desktop", [(42, 100)]);
     let reconcile = |ownership: &mut crate::ownership::Ownership| {
-        let state = provider.state.lock().unwrap();
+        let state = provider.state();
         ownership.reconcile(
             &catalog,
             &state
@@ -305,10 +289,6 @@ fn verified_migrated_ownership_unifies_resources_without_borrowing_whole_host_sc
         );
     };
     reconcile(&mut ownership);
-    let mut sampler = ResourceSampler {
-        provider: provider.clone(),
-        ..Default::default()
-    };
     // Both launchers can exist in the catalog. A previous generic attribution
     // must disappear, not survive in KnownRoots and charge the same PID twice.
     sampler.sample_for_applications(&HashMap::new(), &catalog, &Default::default());
@@ -323,7 +303,7 @@ fn verified_migrated_ownership_unifies_resources_without_borrowing_whole_host_sc
     assert!(!host.measurement.resources_shared);
     // Window closure does not forget the app, and a late audio helper joins it.
     {
-        let mut state = provider.state.lock().unwrap();
+        let mut state = provider.state();
         state.processes.insert(45, process(42, 103));
         state
             .cgroups

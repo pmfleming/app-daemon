@@ -287,28 +287,38 @@ impl ResourcePeaks {
     }
 
     pub(crate) fn merge(&mut self, other: &Self) {
-        self.cpu_percent = self.cpu_percent.max(other.cpu_percent);
-        self.cpu_percent_of_machine = self
-            .cpu_percent_of_machine
-            .max(other.cpu_percent_of_machine);
         self.memory_bytes = self.memory_bytes.max(other.memory_bytes);
-        self.gpu_percent = self.gpu_percent.max(other.gpu_percent);
-        self.gpu_busy_percent = self.gpu_busy_percent.max(other.gpu_busy_percent);
-        self.disk_read_bytes_per_second = self
-            .disk_read_bytes_per_second
-            .max(other.disk_read_bytes_per_second);
-        self.disk_write_bytes_per_second = self
-            .disk_write_bytes_per_second
-            .max(other.disk_write_bytes_per_second);
-        self.network_receive_bytes_per_second = self
-            .network_receive_bytes_per_second
-            .max(other.network_receive_bytes_per_second);
-        self.network_transmit_bytes_per_second = self
-            .network_transmit_bytes_per_second
-            .max(other.network_transmit_bytes_per_second);
-        self.estimated_app_power_watts = self
-            .estimated_app_power_watts
-            .max(other.estimated_app_power_watts);
+        for (peak, value) in [
+            (&mut self.cpu_percent, other.cpu_percent),
+            (
+                &mut self.cpu_percent_of_machine,
+                other.cpu_percent_of_machine,
+            ),
+            (&mut self.gpu_percent, other.gpu_percent),
+            (&mut self.gpu_busy_percent, other.gpu_busy_percent),
+            (
+                &mut self.disk_read_bytes_per_second,
+                other.disk_read_bytes_per_second,
+            ),
+            (
+                &mut self.disk_write_bytes_per_second,
+                other.disk_write_bytes_per_second,
+            ),
+            (
+                &mut self.network_receive_bytes_per_second,
+                other.network_receive_bytes_per_second,
+            ),
+            (
+                &mut self.network_transmit_bytes_per_second,
+                other.network_transmit_bytes_per_second,
+            ),
+            (
+                &mut self.estimated_app_power_watts,
+                other.estimated_app_power_watts,
+            ),
+        ] {
+            *peak = peak.max(value);
+        }
     }
 }
 

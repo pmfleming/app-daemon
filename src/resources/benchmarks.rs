@@ -15,7 +15,7 @@ use std::{
 pub(crate) fn run(iterations: usize) -> anyhow::Result<Vec<Measurement>> {
     let provider = Arc::new(TestProvider::default());
     {
-        let mut state = provider.state.lock().unwrap();
+        let mut state = provider.state();
         for pid in 1..=1000 {
             state.processes.insert(
                 pid,
@@ -80,7 +80,7 @@ pub(crate) fn run(iterations: usize) -> anyhow::Result<Vec<Measurement>> {
     // Separate provider state prevents any finishing warm-cache worker from
     // entering the blocked scenario's barrier.
     let provider = Arc::new(TestProvider {
-        state: std::sync::Mutex::new(provider.state.lock().unwrap().clone()),
+        state: std::sync::Mutex::new(provider.state().clone()),
         ..Default::default()
     });
     let gate = Arc::new(Barrier::new(WORKERS + 1));
@@ -118,7 +118,7 @@ fn sample(
     targets: &HashMap<String, Vec<u32>>,
 ) {
     {
-        let mut state = provider.state.lock().unwrap();
+        let mut state = provider.state();
         state.system_ticks += 1000;
         for process in state.processes.values_mut() {
             process.total_ticks += 1;
