@@ -2,7 +2,7 @@
 use super::*;
 use crate::{api, catalog::Catalog, daemon::AppDaemon, service::ApplicationService};
 use anyhow::{Context, ensure};
-use serde_json::json;
+use serde_json::{Value, json};
 use shelllist_daemon_tokio::{OwnedTaskRegistry, ServiceBoundary};
 use std::process::Stdio;
 use tokio::{
@@ -112,7 +112,7 @@ async fn exact_result_limit_and_one_byte_over_on_socket_bridge_and_dbus() -> Res
     let listener = JsonlListener::bind(&root.path().join("run"), "app-daemon").await?;
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(listener.serve(
-        Arc::new(Service(service)),
+        Arc::new(Service::new(&service).await?),
         crate::client::AppCorrelation,
         JsonlSocketConfig::default(),
         async {

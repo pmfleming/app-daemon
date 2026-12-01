@@ -1,75 +1,64 @@
 //! In-process ingress through the same admitted service methods as D-Bus.
 use super::{AppDaemon, OBJECT_PATH};
 use anyhow::Result;
-use serde_json::Value;
-use shelllist_daemon_tokio::{JsonlListener, JsonlSocketConfig, LocalJsonlService, SocketSession};
+use shelllist_daemon_tokio::{
+    JsonlListener, JsonlSocketConfig, SocketSession, TextJsonlService, TextService,
+};
 use std::sync::Arc;
+use zbus::object_server::InterfaceRef;
 
-struct Service(zbus::Connection);
-impl LocalJsonlService for Service {
-    async fn call(&self, session: &SocketSession, method: &str, params: Value) -> Result<Value> {
-        let interface = self
-            .0
+/// Parameters reach `call_owned` as the client's text and its reply text is
+/// written as is: the socket adds no JSON round trip of its own.
+struct Service(InterfaceRef<AppDaemon>);
+impl Service {
+    /// The interface must already be exported; it is resolved once, not per call.
+    async fn new(connection: &zbus::Connection) -> Result<TextService<Self>> {
+        let interface = connection
             .object_server()
             .interface::<_, AppDaemon>(OBJECT_PATH)
             .await?;
-        let daemon = interface.get().await;
-        decode(
-            daemon
-                .call_owned(method, &params.to_string(), Some(session.owner().into()))
-                .await,
-        )
+        Ok(TextService(Self(interface)))
     }
-    async fn subscribe(&self, session: &SocketSession, streams: Vec<String>) -> Result<Value> {
-        let interface = self
-            .0
-            .object_server()
-            .interface::<_, AppDaemon>(OBJECT_PATH)
-            .await?;
-        let daemon = interface.get().await;
+}
+impl TextJsonlService for Service {
+    async fn call(
+        &self,
+        session: &SocketSession,
+        method: &str,
+        params_json: &str,
+    ) -> Result<String> {
+        let daemon = self.0.get().await;
+        Ok(daemon
+            .call_owned(method, params_json, Some(session.owner().into()))
+            .await)
+    }
+    async fn subscribe(&self, session: &SocketSession, streams: Vec<String>) -> Result<String> {
+        let daemon = self.0.get().await;
         let lifetime = session.clone();
-        decode(
-            daemon
-                .subscribe_owned(
-                    streams,
-                    Some(session.owner().into()),
-                    session.clone().into(),
-                    async move { lifetime.closed().await },
-                )
-                .await,
-        )
+        Ok(daemon
+            .subscribe_owned(
+                streams,
+                Some(session.owner().into()),
+                session.clone().into(),
+                async move { lifetime.closed().await },
+            )
+            .await)
     }
-    async fn cancel(&self, session: &SocketSession, id: &str) -> Result<Value> {
-        let interface = self
-            .0
-            .object_server()
-            .interface::<_, AppDaemon>(OBJECT_PATH)
-            .await?;
-        let daemon = interface.get().await;
-        decode(daemon.cancel_owned(id, Some(session.owner())).await)
+    async fn cancel(&self, session: &SocketSession, id: &str) -> Result<String> {
+        let daemon = self.0.get().await;
+        Ok(daemon.cancel_owned(id, Some(session.owner())).await)
     }
     async fn disconnected(&self, session: &SocketSession) {
-        if let Ok(interface) = self
-            .0
-            .object_server()
-            .interface::<_, AppDaemon>(OBJECT_PATH)
-            .await
-        {
-            let daemon = interface.get().await;
-            daemon
-                .applications
-                .cancel_owner_operations(session.owner())
-                .await;
-        }
+        let daemon = self.0.get().await;
+        daemon
+            .applications
+            .cancel_owner_operations(session.owner())
+            .await;
     }
 }
 #[cfg(test)]
 #[path = "socket/qualification.rs"]
 mod qualification;
-
-fn decode(response: String) -> Result<Value> {
-    Ok(serde_json::from_str(&response)?)
-}
 
 pub(super) async fn listen(
     connection: zbus::Connection,
@@ -80,7 +69,7 @@ pub(super) async fn listen(
     JsonlListener::bind(std::path::Path::new(&runtime), "app-daemon")
         .await?
         .serve(
-            Arc::new(Service(connection)),
+            Arc::new(Service::new(&connection).await?),
             crate::client::AppCorrelation,
             JsonlSocketConfig::default(),
             stop,
